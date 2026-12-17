@@ -768,6 +768,11 @@ def _build_welcome_html(version_name: str, install: bool, linux_package_kind=Non
           <p>Version {version_name} の変更内容です。</p>
         </div>
         <div class="release-scroll">
+          <h2>1.3.1.1 Stable</h2>
+          <ul>
+            <li><span class="tag tag-fix">改善</span> CVE-2026-102322 の影響を排除した1.3.1.0のビルドです。</li>
+          </ul>
+          <hr>
           <h2>1.3.1.0 Stable</h2>
           <ul>
             <li><span class="tag tag-new">追加</span> Linuxでzstandardを使用するようになりました。</li>

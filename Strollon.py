@@ -80,8 +80,8 @@ BROWSER_TARGET_ARCHITECTURE: str = f"{_detect_os_prefix()}-{_detect_arch_suffix(
 # =====================================================================
 
 BROWSER_NAME             = "Strollon"
-BROWSER_VERSION_SEMANTIC = "1.3.1.0"
-BROWSER_VERSION_NAME     = "1.3.1.0 Stable"
+BROWSER_VERSION_SEMANTIC = "1.3.1.1"
+BROWSER_VERSION_NAME     = "1.3.1.1 Stable"
 BROWSER_FULL_NAME        = f"{BROWSER_NAME} {BROWSER_VERSION_NAME}"
 
 # =====================================================================
@@ -91,7 +91,7 @@ BROWSER_FULL_NAME        = f"{BROWSER_NAME} {BROWSER_VERSION_NAME}"
 # INSTALL = False → ポータブル版（実行ファイル隣のディレクトリを使用）
 # =====================================================================
 
-INSTALL: bool = True
+INSTALL: bool = False
 
 UPDATE_CHECK_URL = (
     f"https://abatbeliever.net/upd/Strollon/"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-VERSION="${1:?バージョン番号を指定してください（例: 1.3.0.0）}"
+VERSION="${1:?バージョン番号を指定してください（例: 1.3.1.1）}"
 ARCH="${2:-amd64}"                                  # .deb向け: amd64 / arm64 等
 RPM_ARCH="$([ "${ARCH}" = amd64 ] && echo x86_64 || echo "${ARCH}")"
 
