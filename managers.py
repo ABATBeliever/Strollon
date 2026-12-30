@@ -1,7 +1,5 @@
-"""
-Strollon Browser - データ管理クラス群
-履歴、ブックマーク、ダウンロード、セッション管理、更新チェック
-"""
+"""Strollon Browser - データ管理クラス群
+履歴、ブックマーク、ダウンロード、セッション管理、更新チェック"""
 
 import sqlite3
 import json
@@ -25,32 +23,14 @@ from constants import (
 # =====================================================================
 # HTTPS通信ヘルパー（OS証明書ストア優先 + certifiフォールバック）
 # =====================================================================
-#
-# 1.3.0.0 バグ修正: 一部のWindows環境で、広告ブロックのフィルターダウンロード・
-# 更新チェックの両方が常に
-#   [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed:
-#   unable to get local issuer certificate
-# で失敗する不具合が報告された。urlopen() が明示的にcontextを渡さない場合、
-# ssl.create_default_context() は内部的にOSの証明書ストアを参照するが、
-# Nuitkaでビルドしたスタンドアロン配布物では、実行環境によってはこの
-# システム証明書ストアの参照がうまくいかないケースがある
-# （python.orgの通常のインストーラーで実行した場合には発生しない）。
-#
-# ここで「certifiへ完全に切り替える」のではなく「OS証明書ストアで検証に
-# 失敗した場合にのみ certifi 同梱のCAバンドルで再試行する」設計にしている
-# 理由: 社内プロキシ等でOS証明書ストアに独自のルートCAを追加している
-# 企業環境では、そのOS証明書ストアでの検証が正しい挙動であり、certifiの
-# 一般公開CAバンドルだけを使うとかえって接続できなくなる（実際に動作検証中、
-# この開発環境のサンドボックスがまさにその状態だった: OS既定では成功するのに
-# certifi固定にすると社内的な検証エラーになった）。まずOS既定を試し、
-# 証明書検証エラーの場合にだけcertifiで再試行することで、両方のケースに
-# 対応できるようにする。
+# Nuitka配布物の一部環境ではOS証明書ストアを参照できず検証に失敗するため、
+# OS既定で失敗した場合にだけ certifi のCAバンドルで再試行する。
+# （certifi固定にしないのは、独自ルートCAを持つ企業環境ではOS側の検証が正しいため）
 _CERTIFI_CONTEXT = None
 _CERTIFI_CONTEXT_TRIED = False
 
 def _get_certifi_context():
-    """certifi同梱のCAバンドルを使ったSSLContextを返す（フォールバック用）。
-    certifi未インストール、または構築に失敗した場合は None を返す。"""
+    """certifi同梱のCAバンドルを使ったSSLContextを返す（フォールバック用）。"""
     global _CERTIFI_CONTEXT, _CERTIFI_CONTEXT_TRIED
     if _CERTIFI_CONTEXT_TRIED:
         return _CERTIFI_CONTEXT
@@ -65,12 +45,7 @@ def _get_certifi_context():
 
 
 def _fetch_url(url: str, timeout: float, user_agent: str) -> bytes:
-    """
-    urlopen() のラッパー。まずOS既定の証明書ストアで通信を試み、
-    証明書検証エラー（ssl.SSLCertVerificationError）の場合にのみ
-    certifi 同梱のCAバンドルで自動的に再試行する。
-    それ以外の例外（タイムアウト・DNS失敗等）はそのまま呼び出し元に送出する。
-    """
+    """urlopen() のラッパー。"""
     req = Request(url, headers={"User-Agent": user_agent})
     try:
         with urlopen(req, timeout=timeout) as resp:
@@ -159,10 +134,7 @@ class HistoryManager:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                # クエリ中の LIKE ワイルドカード（% と _）およびエスケープ文字自体を
-                # エスケープしてから ESCAPE 句を指定する。これをしないと、例えば
-                # 検索欄に "%" や "_" を含む文字列を入力した際に、意図せず
-                # ワイルドカードとして働いてしまう（不正確な検索結果につながる）。
+                # クエリ中の LIKE ワイルドカード（% と _）とエスケープ文字をエスケープし、ESCAPE 句を指定する
                 escaped_query = (
                     query.replace('\\', '\\\\')
                          .replace('%', '\\%')
@@ -449,23 +421,7 @@ class SessionManager:
         self.session_file = SESSION_FILE
 
     def save_session(self, tabs_data):
-        """
-        セッションを保存する。
-        tabs_data は {"tabs": [...], "active_index": N} の辞書形式。
-        バージョンスタンプを付与して保存する。
-
-        1.3.1.0 バグ修正（ASI-0014）: 一時ファイルに書き込んでから
-        os.replace() で本番ファイルに差し替える、アトミックな書き込みに
-        変更した。以前は session_file に直接 open(..., 'w') していた
-        ため、書き込みの途中で中断する（別プロセスが同時に同じ
-        session.json へ書き込んだ場合や、書き込み中にクラッシュ・強制
-        終了した場合等）と、不完全な（壊れた）JSONが残ってしまうことが
-        あった。load_session() はJSON読み込みに失敗すると黙って
-        「セッションなし」を返す実装のため、これが「前回開いていた
-        タブが復元されない」症状の原因になっていた。os.replace() は
-        同一ファイルシステム内であれば失敗しても元ファイルを破壊しない
-        （書き込み中の状態を外部から観測されることがない）。
-        """
+        """セッションを保存する。"""
         try:
             stamped = stamp_version_to_json(tabs_data)
             self.session_file.parent.mkdir(parents=True, exist_ok=True)
@@ -483,13 +439,7 @@ class SessionManager:
             log(f"[ERROR] Failed to save session: {e}")
 
     def load_session(self):
-        """
-        セッションを読み込む。
-        戻り値:
-          ("ok",   dict)           正常読み込み
-          ("newer_version", str)   現在より新しいStrollonが書いたデータ（str=そのバージョン）
-          ("empty", None)          ファイルなし or 空
-        """
+        """セッションを読み込む。"""
         if not self.session_file.exists():
             return ("empty", None)
 
@@ -515,13 +465,7 @@ class SessionManager:
 # =====================================================================
 
 class AdBlockManager:
-    """
-    広告ブロックマネージャー。
-
-    キャッシュ:
-      - フィルタテキスト : DATA_DIR / "adblock_filters.dat"  (ダウンロード生テキスト)
-      - シリアライズ済み : DATA_DIR / "adblock_engine.bin"   (高速ロード用)
-    """
+    """広告ブロックマネージャー。"""
 
     FILTER_URLS = [
         "https://easylist.to/easylist/easylist.txt",
@@ -530,12 +474,7 @@ class AdBlockManager:
     ]
 
     # QWebEngineUrlRequestInfo.ResourceType → adblock resource type 文字列
-    #
-    # 0.7.5.0 [1.0.0.0-rc3]: 以前の対応表は ResourceTypeFavicon(=12) が
-    # 抜けていたため、Xhr 以降の値がすべて1つずつズレていた
-    # （実際の Xhr=13 が誤って「ping」として判定される等）。
-    # https://doc.qt.io/qt-6/qwebengineurlrequestinfo.html の
-    # ResourceType 一覧に基づき正しい値へ修正。
+    # 値は https://doc.qt.io/qt-6/qwebengineurlrequestinfo.html に基づく
     _RESOURCE_TYPE_MAP = {
         0:  "document",        # MainFrame
         1:  "subdocument",     # SubFrame
@@ -573,18 +512,10 @@ class AdBlockManager:
         self._rule_count = 0
         # ブロック実績カウンター（設定ファイルから復元し累積保存）
         self._block_count: int = self._settings.value("adblock_block_count", 0, type=int)
-        # フィルター更新用バックグラウンドスレッドの追跡
-        # （終了時にこのスレッドを待たずにプロセスを終了すると、Windowsで
-        #   ヒープ破壊クラッシュの原因になり得るため）
+        # フィルター更新スレッドの追跡（終了時に待たないと Windows でヒープ破壊クラッシュの原因になる）
         self._update_thread = None
-        # 1.3.0.0: 直近のフィルター更新結果 (success: bool, message: str) | None。
-        # 以前は update_filters() の callback に渡すだけで、Settings画面（
-        # strollon://settings）側では一切使われておらず、ログファイル
-        # （strollon.log。起動のたびに上書きされる）を見ない限り、更新が
-        # 実際に失敗していても画面上は何も変化がなく「更新ボタンを押しても
-        # 反応がない／ダウンロードできているのか分からない」ように見えて
-        # いた。ここに保持しておき、Settings画面の再読み込み時に一度だけ
-        # 消費して結果（成功/失敗とその理由）を画面に表示できるようにする。
+        # 直近のフィルター更新結果 (success: bool, message: str) | None。
+        # 設定画面の再読み込み時に一度だけ消費して表示する。
         self._last_update_result = None
         self._load_engine()
 
@@ -651,14 +582,7 @@ class AdBlockManager:
         self._log(f"[AdBlock] Allowlist updated ({len(entries)} entries)")
 
     def should_block(self, url: str, source_url: str = "", resource_type: int = 255) -> bool:
-        """
-        url をブロックすべきなら True を返す。
-
-        Args:
-            url:           チェックするリクエスト URL
-            source_url:    リクエスト元ページの URL（省略時は空文字）
-            resource_type: QWebEngineUrlRequestInfo.ResourceType の整数値
-        """
+        """url をブロックすべきなら True を返す。"""
         if not self.is_enabled() or not self._loaded or self._engine is None:
             return False
 
@@ -689,18 +613,7 @@ class AdBlockManager:
         return self._rule_count
 
     def get_cosmetic_resources(self, url: str):
-        """
-        1.3.0.0: 指定URLに対するコスメティックフィルタ情報
-        （adblock.UrlSpecificResources）を返す。無効時・未ロード時は None。
-
-        これまで Strollon は check_network_urls() によるネットワークレベルの
-        リクエストブロックのみを行っており、EasyList/EasyPrivacy が多く含む
-        要素非表示ルール（##selector 等）を一切適用していなかった。
-        そのため、広告用のiframe/スクリプト自体はブロックできていても、
-        その「空になった枠」やアンチアドブロック検知用のダミー要素が
-        非表示にならずに残り、サイト側の検知スクリプトに広告ブロッカーの
-        存在を気付かれてしまうケースがあった。
-        """
+        """指定URLに対するコスメティックフィルタ情報（adblock.UrlSpecificResources）を返す。"""
         if not self.is_enabled() or not self._loaded or self._engine is None:
             return None
         if not (url.startswith("http://") or url.startswith("https://")):
@@ -712,12 +625,7 @@ class AdBlockManager:
             return None
 
     def get_generic_hide_selectors(self, classes, ids, exceptions):
-        """
-        1.3.0.0: ページ内に実在するクラス名・ID群（classes/ids）から、
-        適用すべき汎用非表示セレクタ（ドメイン非依存の ##.foo のようなルール）
-        のリストを返す。exceptions は get_cosmetic_resources() が返した
-        UrlSpecificResources.exceptions をそのまま渡すこと。
-        """
+        """ページ内に実在するクラス名・ID群（classes/ids）から、適用すべき汎用非表示セレクタ（ドメイン非依存の ##.foo のようなルール）のリストを返す。"""
         if not self.is_enabled() or not self._loaded or self._engine is None:
             return []
         try:
@@ -740,12 +648,7 @@ class AdBlockManager:
         return self._update_thread is not None and self._update_thread.is_alive()
 
     def pop_last_update_result(self):
-        """
-        1.3.0.0: 直近のフィルター更新結果を (success, message) のタプルで
-        返し、内部状態はクリアする（一度取得したら消費される）。
-        更新が一度も行われていない場合は None を返す。
-        Settings画面のリロード直後に一度だけ結果を表示するために使う。
-        """
+        """直近のフィルター更新結果を (success, message) のタプルで返し、内部状態はクリアする（一度取得したら消費される）。"""
         result = self._last_update_result
         self._last_update_result = None
         return result
@@ -760,17 +663,8 @@ class AdBlockManager:
             if callback:
                 callback(False, message)
             return
-        # 0.7.5.0 [1.0.0.0-rc3]: 以前は daemon=True の生スレッドをどこにも
-        # 保持していなかった。このスレッドはネットワークI/O（urlopen）や
-        # adblock（Rust拡張）によるEngine構築・ファイルシリアライズという
-        # ネイティブ処理を行うため、これが実行中にアプリを終了すると
-        # Pythonインタプリタの終了処理とスレッドの動作が競合し、Windowsで
-        # ヒープ破壊クラッシュ（終了時に code 0xc0000374 が出る不具合）の
-        # 原因になっていた。
-        # daemon=False にすることで、Pythonの標準の終了処理が必ずこの
-        # スレッドの完了を待ってからインタプリタを終了するようになる上、
-        # スレッドオブジェクト自体も self._update_thread に保持し、
-        # closeEvent 側からも明示的に完了を待てるようにする。
+        # daemon=False で保持し、終了時に完了を待つ
+        # （実行中に終了すると Windows でヒープ破壊クラッシュ (0xc0000374) になるため）
         self._update_thread = threading.Thread(
             target=self._download_and_rebuild, args=(callback,), daemon=False
         )
@@ -809,7 +703,6 @@ class AdBlockManager:
                 self._log(f"[WARN] AdBlock: cache load failed ({e}), rebuilding from text...")
                 # キャッシュが壊れていたら削除してテキストから再構築
 
-        # テキストファイルから構築
         if self._filter_path.exists():
             self._build_engine_from_text()
         else:
@@ -817,18 +710,7 @@ class AdBlockManager:
             self._loaded = True
 
     def _build_engine_from_text(self):
-        """
-        adblock_filters.dat のテキストから Engine を構築してシリアライズ
-        キャッシュを作る。
-
-        戻り値: (success, error_message) のタプル。
-        1.3.0.0: 以前はここで例外を捕捉してログに残すだけで、呼び出し元
-        （_download_and_rebuild）には常に「成功」として伝わっていた。
-        そのため、例えば adblock（Rust拡張）側の問題でEngine構築自体が
-        失敗していても、Settings画面には「フィルターを更新しました」と
-        表示され、実際には広告ブロックが機能していない、という状態に
-        気付けなかった。戻り値で成否を伝えるようにする。
-        """
+        """adblock_filters.dat のテキストから Engine を構築してシリアライズキャッシュを作る。"""
         import adblock as _ab
         try:
             with open(self._filter_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -839,9 +721,7 @@ class AdBlockManager:
             engine = _ab.Engine(fs, optimize=True)
 
             # シリアライズキャッシュを保存（次回起動が速くなる）
-            # 1.3.1.0: 一時ファイルへ書き出してから差し替える（アトミック）。
-            # 直接書くと、途中で終了した場合に壊れた adblock_engine.bin が
-            # 残り、次回起動時の高速ロードが失敗する。
+            # 一時ファイルへ書いてから差し替える（中断しても壊れたファイルが残らない）
             import os, threading
             self._engine_path.parent.mkdir(parents=True, exist_ok=True)
             _tmp_engine = self._engine_path.with_name(
@@ -881,10 +761,7 @@ class AdBlockManager:
         errors = []
 
         for url in self.get_filter_urls():
-            # フィルターURLは http/https のみ許可する（多層防御）。
-            # 変更自体はアクショントークンで保護済みだが、file:// 等の
-            # ローカル/内部スキームを urlopen() に渡してしまう経路を
-            # そもそも塞いでおく。
+            # フィルターURLは http/https のみ許可する（file:// 等を urlopen() に渡さない）
             if not (url.startswith("http://") or url.startswith("https://")):
                 errors.append(f"{url}: unsupported scheme (http/https only)")
                 self._log(f"[WARN] AdBlock: rejected non-http(s) filter URL: {url}")
@@ -908,11 +785,8 @@ class AdBlockManager:
                 callback(False, message)
             return
 
-        # テキストを保存
         try:
-            # 1.3.1.0: アトミック書き込み（書き込み途中の中断で、切り詰められた
-            # フィルターファイルが残り、次回起動で不完全なルールから
-            # Engineを構築してしまうのを防ぐ）。
+            # アトミック書き込み（中断で切り詰められたフィルターが残らないように）
             atomic_write_text(self._filter_path, "\n".join(all_lines))
         except Exception as e:
             message = f"保存に失敗しました: {e}"
@@ -940,9 +814,8 @@ class AdBlockManager:
                 msg += f"\n※一部取得失敗: {len(errors)} 件"
             success = True
         else:
-            # ダウンロード自体は成功したが、Engineの構築（adblock拡張側の処理）に
-            # 失敗したケース。これを「成功」として報告すると、広告ブロックが
-            # 実際には機能していないことに気付けなくなるため失敗として扱う。
+            # 取得は成功したが Engine の構築に失敗したケース。
+            # 成功と報告すると無効に気付けないため、失敗として扱う。
             msg = f"フィルターの取得はできましたが、エンジンの構築に失敗しました: {build_error}"
             success = False
         self._last_update_result = (success, msg)

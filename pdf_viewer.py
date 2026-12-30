@@ -1,32 +1,6 @@
-"""
-Strollon Browser - PDF.js 統合モジュール
-=====================================================================
-WebEngine 標準の PDF ビューアは使用せず、pdf.js (Apache-2.0) を
-strollon-pdf:// という専用の内部スキームでホストして表示する。
-
-設計概要
----------------------------------------------------------------------
-1. PDF への「ナビゲーション」は WebEngine 側では「ダウンロード」として
-   検出される（PdfViewerEnabled=False のため）。browser.py 側の
-   on_download_requested でこれを捕まえ、ユーザーの目に見えるURLは
-   元のPDF URLのまま、実体だけを pdf.js ビューアに差し替える。
-
-2. キャッシュは sha-256(元URL) を鍵として pdfjs_cache/ 配下に保存する。
-   起動時・終了時にクリアする。
-
-3. ビューアの表示用URL:
-     strollon-pdf://viewer/web/viewer.html?file=strollon-pdf://viewer/data/<sha256>/xxx.pdf
-   アドレスバーには常に元のPDF URLを表示する。逆引き手段として
-   _pdf_digest_to_original dict（sha256 → 元URL）を使い、QUrlの
-   文字列化の揺らぎに左右されない設計にしている。
-
-4. pdf.js のアセットとキャッシュPDFを同一オリジン（strollon-pdf://viewer）
-   で配信することで fetch()/Worker の CORS 問題を回避する。
-
-5. viewer.html 配信時に、Strollon と統合できない機能
-   （印刷・ファイルを開く・プレゼンテーションモード・ページ番号入力）を
-   CSS で非表示にする。
-"""
+"""Strollon Browser - PDF.js 統合モジュール
+strollon-pdf:// 専用スキームで pdf.js (Apache-2.0) をホストして PDF を表示する。
+キャッシュは sha-256(ソルト+元URL) をキーに pdfjs_cache/ へ保存し、起動時・終了時に削除する。"""
 
 from __future__ import annotations
 
@@ -56,28 +30,13 @@ PDF_CACHE_SUBDIR = "pdfjs_cache"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # =====================================================================
-# キャッシュキー用ソルト（プロセス起動ごとにランダム生成・揮発性）
+# キャッシュキー用ソルト（プロセス起動ごとにランダム生成）
 # =====================================================================
-# 0.7.3.0 [1.0.0.0-rc1] で導入。
-# 以前は sha256(元URL) をそのままキャッシュキー（strollon-pdf:// のパス）に
-# 使っていたため、外部Webページが既知のPDF URLから同じダイジェストを
-# 事前計算し、strollon-pdf://viewer/data/<digest>/... へ fetch() 等で
-# アクセスを試みることで「そのPDFを開いたことがあるか」を推測できる
-# 履歴推測（history sniffing）の穴があった。
-# プロセスごとに変わる秘密のソルトをダイジェスト計算に混ぜることで、
-# 外部から事前計算・推測ができないようにする（strollon:// 側の
-# アクショントークンとは別物・別目的）。
-# =====================================================================
+# 外部ページがPDFのURLからダイジェストを事前計算し、閲覧履歴を推測するのを防ぐ。
 _PDF_CACHE_SALT: bytes = secrets.token_bytes(32)
 
-# ---- Strollon が非表示にするツールバー要素 -----------------------------------
-# QtWebEngine のChromiumバージョンでは動作しない・または Strollon と
-# 統合できない機能を CSS で完全に隠す。
-#   - 印刷ボタン (#printButton, #secondaryPrint)
-#   - ファイルを開く (#secondaryOpenFile)
-#   - プレゼンテーションモード (#presentationMode)
-#   - ページ番号入力欄 (.loadingInput.start, #numPages) ← 前後ナビは残す
-# セパレータの浮きも考慮して親要素ごと隠せるものは親ごと隠す。
+# Strollon と統合できない PDF.js のツールバー機能を CSS で隠す
+# （印刷・ファイルを開く・プレゼンテーションモード・ページ番号入力）
 _STROLLON_CSS = b"""
 /* Strollon: hide unsupported toolbar features */
 /* Print */
@@ -156,12 +115,7 @@ def pdf_cache_dir(base_cache_dir: Path) -> Path:
 
 
 def url_to_digest(url: str) -> str:
-    """
-    URL文字列から SHA-256 hex を生成する。キャッシュキー兼逆引きキー。
-    プロセス固有のソルト(_PDF_CACHE_SALT)を混ぜることで、外部Webページが
-    既知のURLからダイジェストを事前計算して strollon-pdf://viewer/data/...
-    への到達を試み、閲覧履歴を推測することを防ぐ。
-    """
+    """URL文字列から SHA-256 hex を生成する。"""
     return hashlib.sha256(
         _PDF_CACHE_SALT + url.encode("utf-8", errors="surrogatepass")
     ).hexdigest()
@@ -196,7 +150,7 @@ def friendly_filename(original_url: str) -> str:
 
 def build_viewer_url(original_url: str, cache_path: Path) -> QUrl:
     """pdf.js ビューアを開くための strollon-pdf:// URL を組み立てる。"""
-    digest = cache_path.stem  # = sha-256
+    digest = cache_path.stem
 
     data_url = QUrl()
     data_url.setScheme(PDF_SCHEME_STR)
@@ -214,21 +168,13 @@ def build_viewer_url(original_url: str, cache_path: Path) -> QUrl:
 
 
 def digest_from_viewer_url(raw_url: str) -> str | None:
-    """
-    strollon-pdf://viewer/web/viewer.html?file=... という URL から
-    SHA-256 ダイジェスト文字列を抽出して返す。
-    解析できなければ None を返す。
-
-    これにより QUrl.toString() のパーセントエンコーディングの揺らぎに
-    依存せず、ダイジェスト経由で元URLを逆引きできる。
-    """
+    """strollon-pdf://viewer/web/viewer.html?file=... という URL からSHA-256 ダイジェスト文字列を抽出して返す。"""
     if not raw_url.startswith(f"{PDF_SCHEME_STR}://{PDF_VIEWER_HOST}/web/viewer.html"):
         return None
     try:
         qurl = QUrl(raw_url)
         file_param = QUrlQuery(qurl.query()).queryItemValue("file", QUrl.FullyDecoded)
-        # QUrl が返す file_param（完全デコード済み）と、
-        # さらにもう一度 unquote した候補の両方を試す（二重エンコーディング対策）
+        # 完全デコード済みの値と、さらに unquote した値の両方を試す（二重エンコード対策）
         candidates = [file_param, unquote(file_param)] if file_param else []
         # フォールバック: QUrl が使えない/失敗した場合は生文字列から正規表現で探す
         candidates += [raw_url, unquote(raw_url), unquote(unquote(raw_url))]
@@ -253,17 +199,7 @@ def is_pdf_viewer_url(url: str) -> bool:
 # =====================================================================
 
 class PdfSchemeHandler(QWebEngineUrlSchemeHandler):
-    """
-    strollon-pdf://viewer/ 配下のリクエストを処理するハンドラー。
-
-      strollon-pdf://viewer/web/...    … pdfjs_dir 配下の静的アセット
-      strollon-pdf://viewer/build/...  … 同上
-      strollon-pdf://viewer/data/<sha256>/<任意のファイル名>.pdf
-                                        … キャッシュ済みPDF実体
-
-    viewer.html を返す際は <style> タグを挿入し、
-    Strollon と統合できないツールバー機能を非表示にする。
-    """
+    """strollon-pdf://viewer/ 配下のリクエストを処理するハンドラー。"""
 
     def __init__(self, pdfjs_dir: Path, cache_dir: Path, parent=None):
         super().__init__(parent)
@@ -300,7 +236,6 @@ class PdfSchemeHandler(QWebEngineUrlSchemeHandler):
             job.fail(QWebEngineUrlRequestJob.UrlNotFound)
             return
 
-        # viewer.html のみ CSS を注入する
         if target.name == "viewer.html":
             self._reply_viewer_html(job, target)
             return
@@ -315,7 +250,6 @@ class PdfSchemeHandler(QWebEngineUrlSchemeHandler):
             job.fail(QWebEngineUrlRequestJob.RequestFailed)
             return
 
-        # </head> の直前にスタイルタグを挿入する
         patched = html_bytes.replace(b"</head>", _STYLE_INJECTION, 1)
 
         buf = QBuffer(job)          # job を親にして寿命を確保

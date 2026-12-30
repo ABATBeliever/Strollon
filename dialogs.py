@@ -1,7 +1,5 @@
-"""
-Strollon Browser - ダイアログ類
-ブックマーク追加・ページ保存・ページ内検索
-"""
+"""Strollon Browser - ダイアログ類
+ブックマーク追加・ページ保存・ページ内検索"""
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -14,7 +12,7 @@ from constants import STYLES
 
 
 # =====================================================================
-# 履歴・ダウンロード カードウィジェット
+# ブックマーク追加ダイアログ
 # =====================================================================
 
 class AddBookmarkDialog(QDialog):
@@ -33,11 +31,9 @@ class AddBookmarkDialog(QDialog):
         layout.setSpacing(15)
         layout.setContentsMargins(20, 20, 20, 20)
         
-        # タイトル
         title_label = QLabel("<h3>新しいブックマークを追加</h3>")
         layout.addWidget(title_label)
         
-        # フォームレイアウト
         form_layout = QFormLayout()
         form_layout.setSpacing(10)
         
@@ -56,7 +52,6 @@ class AddBookmarkDialog(QDialog):
         
         layout.addLayout(form_layout)
         
-        # 新しいフォルダ作成
         new_folder_layout = QHBoxLayout()
         self.new_folder_input = QLineEdit()
         self.new_folder_input.setPlaceholderText("新しいフォルダ名を入力（オプション）")
@@ -69,13 +64,11 @@ class AddBookmarkDialog(QDialog):
         
         layout.addLayout(new_folder_layout)
         
-        # 区切り線
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFrameShadow(QFrame.Sunken)
         layout.addWidget(line)
         
-        # ボタン
         button_layout = QHBoxLayout()
         button_layout.addStretch()
         
@@ -146,8 +139,8 @@ class SavePageDialog(QDialog):
 
         format_group = QGroupBox("保存形式")
         format_layout = QVBoxLayout()
-        self.png_radio = QRadioButton("PNG 画像  （現在の表示エリアをキャプチャ）")
-        self.pdf_radio = QRadioButton("PDF ドキュメント  （ページ全体を出力）")
+        self.png_radio = QRadioButton("PNG 画像")
+        self.pdf_radio = QRadioButton("PDF ドキュメント")
         self.png_radio.setChecked(True)
         format_layout.addWidget(self.png_radio)
         format_layout.addWidget(self.pdf_radio)
@@ -166,7 +159,7 @@ class SavePageDialog(QDialog):
         cancel_btn.setStyleSheet(STYLES['button_secondary'])
         cancel_btn.clicked.connect(self.reject)
         button_layout.addWidget(cancel_btn)
-        save_btn = QPushButton("次へ（保存先を指定）")
+        save_btn = QPushButton("次へ")
         save_btn.setMinimumWidth(160)
         save_btn.setStyleSheet(STYLES['button_primary'])
         save_btn.setDefault(True)
@@ -297,11 +290,9 @@ class FindDialog(QDialog):
         layout.setContentsMargins(15, 15, 15, 15)
         layout.setSpacing(12)
         
-        # タイトル
         title_label = QLabel("<h3>ページ内を検索</h3>")
         layout.addWidget(title_label)
         
-        # 検索バーと次/前ボタン
         search_layout = QHBoxLayout()
         
         self.search_input = QLineEdit()
@@ -309,14 +300,12 @@ class FindDialog(QDialog):
         self.search_input.textChanged.connect(self.on_text_changed)
         search_layout.addWidget(self.search_input)
         
-        # 前へボタン
         prev_btn = QPushButton("前へ")
         prev_btn.setStyleSheet(STYLES['button_secondary'])
         prev_btn.setFixedWidth(70)
         prev_btn.clicked.connect(self.find_previous)
         search_layout.addWidget(prev_btn)
         
-        # 次へボタン
         next_btn = QPushButton("次へ")
         next_btn.setStyleSheet(STYLES['button_secondary'])
         next_btn.setFixedWidth(70)
@@ -325,13 +314,11 @@ class FindDialog(QDialog):
         
         layout.addLayout(search_layout)
         
-        # 区切り線
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFrameShadow(QFrame.Sunken)
         layout.addWidget(line)
         
-        # 閉じるボタン
         button_layout = QHBoxLayout()
         button_layout.addStretch()
         
@@ -343,7 +330,6 @@ class FindDialog(QDialog):
         
         layout.addLayout(button_layout)
         
-        # フォーカスを検索フィールドに
         self.search_input.setFocus()
     
     def on_text_changed(self, text):
@@ -351,7 +337,6 @@ class FindDialog(QDialog):
         if text:
             self.web_view.findText(text)
         else:
-            # 空の場合は検索をクリア
             self.web_view.findText("")
     
     def find_next(self):

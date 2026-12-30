@@ -86,14 +86,7 @@ def _is_valid_color(value: str) -> bool:
 # =====================================================================
 
 class ThemeEngine:
-    """
-    スキン（テーマ）エンジン。
-
-    使い方:
-        engine = ThemeEngine(themes_dir)
-        engine.load("Dark")          # themes_dir/Dark.ini を読む
-        styles = engine.build_styles()
-    """
+    """スキン（テーマ）エンジン。"""
 
     def __init__(self, themes_dir: Path):
         self.themes_dir = themes_dir
@@ -111,11 +104,7 @@ class ThemeEngine:
     # ------------------------------------------------------------------
 
     def _ensure_builtin_themes(self):
-        """
-        組み込みテーマ（Default / Dark / Sakura）が themes_dir に存在しない場合、
-        または INI の strollon_version が現在のブラウザバージョンと一致しない場合に
-        再生成する。ユーザーが作成したカスタムテーマは対象外。
-        """
+        """組み込みテーマ（Default / Dark / Sakura）が themes_dir に存在しない場合、または INI の strollon_version が現在のブラウザバージョンと一致しない場合に再生成する。"""
         _BUILTIN_NAMES = {
             "Default": _BUILTIN_DEFAULT_INI,
             "Dark":    _BUILTIN_DARK_INI,
@@ -136,9 +125,7 @@ class ThemeEngine:
             return ""
 
     def _write_builtin_if_outdated(self, name: str, content: str):
-        """
-        ファイルが存在しない、または strollon_version が現バージョンと異なる場合に書き出す。
-        """
+        """ファイルが存在しない、または strollon_version が現バージョンと異なる場合に書き出す。"""
         from constants import BROWSER_VERSION_SEMANTIC
         path = self.themes_dir / f"{name}.ini"
         if path.exists():
@@ -174,11 +161,7 @@ class ThemeEngine:
     # ------------------------------------------------------------------
 
     def load(self, theme_name: str) -> bool:
-        """
-        指定テーマを読み込む。
-        テーマファイルが見つからない・パースエラーの場合は
-        デフォルトにフォールバックして False を返す。
-        """
+        """指定テーマを読み込む。"""
         ini_path = self.themes_dir / f"{theme_name}.ini"
 
         # まずデフォルトパレットにリセット
@@ -189,9 +172,7 @@ class ThemeEngine:
             self._current_theme = "Default"
             return False
 
-        # 1.3.1.0: interpolation=None。既定では値中の "%" が補間構文として扱われ、
-        # テーマINIに hsl(200, 50%, 50%) のような値を書くと、下の
-        # cfg["colors"].items() で（try の外で）例外となりテーマ読込が落ちた。
+        # interpolation=None: 値中の "%"（例: hsl(200, 50%, 50%)）を補間構文として扱わせない
         cfg = configparser.ConfigParser(interpolation=None)
         try:
             cfg.read(str(ini_path), encoding="utf-8")
@@ -238,7 +219,7 @@ class ThemeEngine:
 
     def build_styles(self) -> dict[str, str]:
         """現在のカラーパレットから STYLES ディクショナリを構築して返す"""
-        c = self.c  # ショートハンド
+        c = self.c
 
         styles: dict[str, str] = {}
 
@@ -648,9 +629,7 @@ class ThemeEngine:
             }}
         """
 
-        # ---- icon_colors (qtawesome アイコン色として使う辞書) ----
-        # browser.py 側で qta.icon(..., color=STYLES['icon_...']) として参照できるよう
-        # キーを文字列で格納しておく
+        # icon_colors: browser.py 側で STYLES['icon_...'] として参照する
         styles["icon_color_default"]    = c("text_primary")
         styles["icon_color_primary"]    = c("text_primary")
         styles["icon_color_accent"]     = c("accent_primary")
@@ -907,22 +886,14 @@ tooltip_border      = #5a4888
 # =====================================================================
 # グローバルシングルトン
 # =====================================================================
-# StrollonBrowser.py で初期化し、他モジュールは
-#   from theme import theme_engine, STYLES
-# でアクセスする。
+# 他モジュールは from theme import theme_engine, STYLES で参照する。
 
 theme_engine: ThemeEngine | None = None
 STYLES: dict[str, str] = {}
 
 
 def init_theme_engine(themes_dir: Path, theme_name: str = "Default") -> ThemeEngine:
-    """
-    テーマエンジンを初期化してグローバル STYLES を更新する。
-    StrollonBrowser.py から呼び出すこと。
-
-    テーマの切り替えは設定の変更後にアプリを再起動することで反映される
-    仕様（起動時にこの関数が一度だけ呼ばれ、STYLES が構築される）。
-    """
+    """テーマエンジンを初期化してグローバル STYLES を更新する。"""
     global theme_engine, STYLES
     theme_engine = ThemeEngine(themes_dir)
     theme_engine.load(theme_name)

@@ -33,20 +33,9 @@ import platform
 from pathlib import Path
 
 # =====================================================================
-# プラットフォーム / アーキテクチャ定数（1.2.0.0-rc2: 実行時に自動判定）
+# プラットフォーム / アーキテクチャ定数（実行時に自動判定）
 # =====================================================================
-# 以前は "win-x64" のようにビルドごとに人間が書き換える文字列だったが、
-# 書き換え忘れによる事故や、対応アーキテクチャが増えるたびの手作業を
-# 無くすため、標準ライブラリ platform による実行時の自動判定に変更した。
-#
-# 生成される文字列の形式は以前と同じ: win-x64 / win-a64 / linux-x64 /
-# linux-a64 / mac-x64 / mac-a64 など（UPDATE_CHECK_URL 等で従来通り
-# 使えるように、既存の命名規則を踏襲している）。
-#
-# 注意: Raspberry Pi 特有の "rasp-a64" のような細かい機種判定は
-# platform モジュールだけでは行えないため今回は非対応とした
-# （linux-a64 として扱われる）。
-# =====================================================================
+# 形式: win-x64 / win-a64 / linux-x64 / linux-a64 / mac-x64 / mac-a64（UPDATE_CHECK_URL で使用）。
 
 IS_WINDOWS: bool = platform.system() == "Windows"
 IS_LINUX:   bool = platform.system() == "Linux"
@@ -80,8 +69,8 @@ BROWSER_TARGET_ARCHITECTURE: str = f"{_detect_os_prefix()}-{_detect_arch_suffix(
 # =====================================================================
 
 BROWSER_NAME             = "Strollon"
-BROWSER_VERSION_SEMANTIC = "1.3.1.1"
-BROWSER_VERSION_NAME     = "1.3.1.1 Stable"
+BROWSER_VERSION_SEMANTIC = "1.4.0.0"
+BROWSER_VERSION_NAME     = "1.4.0.0 Stable"
 BROWSER_FULL_NAME        = f"{BROWSER_NAME} {BROWSER_VERSION_NAME}"
 
 # =====================================================================
@@ -91,7 +80,7 @@ BROWSER_FULL_NAME        = f"{BROWSER_NAME} {BROWSER_VERSION_NAME}"
 # INSTALL = False → ポータブル版（実行ファイル隣のディレクトリを使用）
 # =====================================================================
 
-INSTALL: bool = False
+INSTALL: bool = True
 
 UPDATE_CHECK_URL = (
     f"https://abatbeliever.net/upd/Strollon/"
@@ -110,47 +99,27 @@ CHECK_FOR_UPDATES: bool = True
 
 USER_AGENT_PRESETS = {
     0: "",
-    1: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0",
-    2: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0.1 Safari/605.1.15",
-    3: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36",
-    4: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1",
+    1: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/162.0",
+    2: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15",
+    3: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+    4: "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1",
     5: "",
 }
 
 USER_AGENT_PRESET_NAMES = [
-    "デフォルト (Chromium)",
-    "Firefox 152 (Windows)",
-    "Safari 26.0.1 (macOS)",
-    "Chrome Mobile 140 (Android)",
-    "Safari Mobile 18.6 (iOS)",
+    "デフォルト (Chromium 140)",
+    "Firefox 162 (Windows)",
+    "Safari 27.3 (macOS)",
+    "Chrome Mobile 159 (Android)",
+    "Safari Mobile 27.3 (iOS)",
     "カスタム",
 ]
 
 # =====================================================================
-# 実行ファイルの場所（2種類を区別する: 1.2.0.0-rc2で修正）
+# 実行ファイルの場所（2種類を区別する）
 # =====================================================================
-# Nuitka の --onefile ビルドでは、次の2つが別の場所を指す
-# （公式ドキュメントに明記されている既知の仕様）:
-#
-#   ・sys.argv[0] … 実際に実行された「元のexe」のパス（恒久的な場所。
-#     インストーラーやユーザーが置いた場所そのもの）
-#   ・__file__    … ブートストラップが展開した先の場所。--onefile では
-#     一時ディレクトリ（--onefile-tempdir-spec 指定時はその場所）。
-#     --include-data-dir 等でビルド時にバンドルしたデータファイルは
-#     "こちら" に展開される。
-#
-# 以前はこの2つを区別せず単一の _EXE_DIR に統一していたため、
-# 「インストーラーが実exeの隣に置く外部ファイル」（ポータブル設定等）
-# を探す分には動いても、「ビルド時にバンドルしたデータ」（pdf.js等）
-# を探すと、Linuxのonefileビルドでは一時展開ディレクトリではなく
-# 実exeの場所を見に行ってしまい、見つからない、という不具合があった
-# （Windows版は --standalone のみ・onefile無しでビルドしているため、
-#   両者が同じ場所を指し、問題が表面化していなかった）。
-#
-# __compiled__ は Nuitka がコンパイル時にのみ注入するグローバル変数で、
-# 「今、Nuitka化された状態で動いているか」の判定に使える
-# （ソースからの直接実行時は存在しないため NameError になる）。
-# =====================================================================
+# Nuitka --onefile では sys.argv[0]（実exeの場所）と __file__（展開先）が別の場所を指す。
+# __compiled__ は Nuitka でコンパイルされたときだけ存在するグローバル変数。
 
 def _is_nuitka_compiled() -> bool:
     try:
@@ -163,11 +132,7 @@ _IS_NUITKA_COMPILED = _is_nuitka_compiled()
 
 
 def _get_exe_dir() -> Path:
-    """
-    実exe（インストーラー等が実際に配置した恒久的な場所）のディレクトリ。
-    ポータブル設定ファイルなど、「外部から実exeの隣に置かれるファイル」
-    を探す用途に使う。
-    """
+    """実exe（インストーラー等が実際に配置した恒久的な場所）のディレクトリ。"""
     if _IS_NUITKA_COMPILED:
         return Path(sys.argv[0]).resolve().parent
     return Path(__file__).parent.resolve()
@@ -176,27 +141,16 @@ _EXE_DIR = _get_exe_dir()
 
 
 def _get_bundle_dir() -> Path:
-    """
-    ビルド時にバンドルしたデータファイル（--include-data-dir 等）が
-    実際に展開される場所。Nuitka onefileでは一時展開ディレクトリ、
-    standalone単体やソース実行では実行ファイル/スクリプトと同じ
-    ディレクトリになる。
-    """
+    """ビルド時にバンドルしたデータファイル（--include-data-dir 等）が実際に展開される場所。"""
     return Path(__file__).parent.resolve()
 
 _BUNDLE_DIR = _get_bundle_dir()
 
 # =====================================================================
-# pdf.js リソースディレクトリ（1.2.0.0-rc2: 検出ロジックを堅牢化）
+# pdf.js リソースディレクトリ
 # =====================================================================
-# アプリ本体に同梱する静的アセット（Apache-2.0 / pdf.js）。
-# ビルド時にバンドルされたデータなので、本来は _BUNDLE_DIR 基準が正しい
-# （Nuitka onefileの一時展開ディレクトリに配置されるため）。
-# ただし将来のNuitkaの挙動変化や--standaloneのみのビルド構成にも
-# 耐えられるよう、_BUNDLE_DIR を最優先にしつつ _EXE_DIR も候補として
-# 試し、実在する方を採用する。
-# 配置例: <BUNDLE_DIR>/resources/pdfjs/{web,build,LICENSE}
-# =====================================================================
+# 同梱アセット（Apache-2.0 / pdf.js）。_BUNDLE_DIR を優先し、_EXE_DIR も候補にして実在する方を使う。
+# 配置: <BUNDLE_DIR>/resources/pdfjs/{web,build,LICENSE}
 
 def _locate_pdfjs_dir() -> Path:
     candidates = [("_BUNDLE_DIR（ビルド時データの展開先）", _BUNDLE_DIR)]
@@ -208,8 +162,7 @@ def _locate_pdfjs_dir() -> Path:
         if (_path / "web" / "viewer.html").exists():
             return _path
 
-    # どの候補にも見つからない場合は、起動時ログで全候補が分かるよう
-    # 最有力候補（_BUNDLE_DIR基準）を返しておく。
+    # 見つからない場合は、起動ログで候補が分かるよう最有力候補を返す。
     return candidates[0][1] / "resources" / "pdfjs"
 
 PDFJS_DIR = _locate_pdfjs_dir()
@@ -247,12 +200,8 @@ else:
 # =====================================================================
 # モード確定
 # =====================================================================
-# INSTALL = True  → 常に "xdg"
-# INSTALL = False → EXE_DIR/config/<filename> があれば "portable"（なくても "portable"）
-#
-# 初回起動（設定ファイルが存在しない）かどうかは IS_FIRST_RUN で持つ。
-# IS_FIRST_RUN = True のとき browser.py がウェルカムページを最初のタブで開く。
-# =====================================================================
+# INSTALL = True → "xdg" / INSTALL = False → "portable"
+# IS_FIRST_RUN = True（設定ファイルが無い）のとき、browser.py が最初のタブでウェルカムページを開く。
 
 def _determine_mode() -> str:
     return "xdg" if INSTALL else "portable"
@@ -260,28 +209,17 @@ def _determine_mode() -> str:
 INSTALL_MODE: str = _determine_mode()
 
 # =====================================================================
-# Linuxパッケージ形式の判定（1.2.0.0-rc2: 表示専用の診断情報）
+# Linuxパッケージ形式の判定（表示専用）
 # =====================================================================
-# 設定画面の「このブラウザについて」で、Linux版のインストール種別が
-# 常に「インストール版 (XDG)」としか表示されず、AppImage/.deb/.rpm/
-# tarballのどれを使っているか分からない、という問題への対応。
-#
-# 注意: これは表示専用であり、INSTALL_MODE（XDGパスの決定）には
-# 一切影響しない。deb/rpm/tarball(install.sh)はいずれもXDG準拠で
-# 完全に同一の挙動をするため、これらを互いに区別する実用上の意味は
-# 薄いと判断し、ここでは「AppImageかどうか」だけを区別する。
-#
-# AppImageのランタイムは、実行時に自分自身で APPIMAGE という環境変数
-# を設定するため、これを見るだけで確実に判定できる
-# （deb/rpm/tarballではこの環境変数は存在しない）。
-# =====================================================================
+# 設定画面の「このブラウザについて」用。INSTALL_MODE には影響しない。
+# AppImage かどうかだけを、AppImage ランタイムが設定する APPIMAGE 環境変数で判定する。
 
 def _detect_linux_package_kind():
     if not IS_LINUX:
         return None
     if os.environ.get("APPIMAGE"):
         return "AppImage"
-    return "パッケージ版（.deb / .rpm / tarball）"
+    return "パッケージ版(.deb / .rpm / tarball)"
 
 LINUX_PACKAGE_KIND = _detect_linux_package_kind()
 
@@ -299,13 +237,7 @@ IS_FIRST_RUN: bool = _is_first_run()
 
 
 def _check_is_updated() -> bool:
-    """
-    設定ファイルに保存されたバージョンが現在のバージョンより古い場合は更新と判断する。
-    初回起動時は False（IS_FIRST_RUN が True のため welcome は別途表示）。
-
-    configparser で直接ファイルを読む（settings オブジェクト初期化前に呼ばれるため）。
-    キーが存在しない（旧バージョンの設定ファイル）場合は更新扱いにする。
-    """
+    """設定ファイルに保存されたバージョンが現在のバージョンより古い場合は更新と判断する。"""
     if IS_FIRST_RUN:
         return False
     import configparser
@@ -315,7 +247,6 @@ def _check_is_updated() -> bool:
         return False  # ファイルがない = IS_FIRST_RUN が先に検出するはずだが念のため
     try:
         # interpolation=None: 値中の "%" を補間構文として解釈させない
-        # （詳細は StrollonSettings._load_ini のコメント参照）
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read(str(path), encoding="utf-8")
         # セクションが存在しない = 旧形式 → 更新扱い
@@ -379,10 +310,7 @@ def _apply_dirs(mode: str):
     LOG_FILE = STATE_DIR / "strollon.log"
 
     PROFILE_PATH         = STATE_DIR / "profile"
-    # シークレットタブの QWebEngineProfile は 1.1.0.0 でオフレコ（メモリ完結）
-    # プロファイルに変更したため、Chromium側の永続ストレージ用パスは不要になった。
-    # PDFキャッシュ（strollon-pdf:// が読むファイル実体）はStrollon独自の仕組みで
-    # ディスクに書く必要があるため、そちらの置き場所としてのみ引き続き使用する。
+    # シークレットタブはメモリ完結のため、ここは strollon-pdf:// 用 PDF キャッシュの置き場としてだけ使う。
     INCOGNITO_CACHE_PATH = CACHE_DIR / "incognito"
 
 
@@ -406,11 +334,8 @@ def _setup_logger() -> logging.Logger:
     ch.setFormatter(fmt)
     _logger.addHandler(ch)
 
-    # 1.3.1.0: ログファイルは「自分が唯一のインスタンスだと確定した後」に
-    # activate_log_file() で初めて開く。以前はここで mode="w" のまま即座に
-    # 開いていたため、2個目のプロセス（リンク経由の起動など）が、起動中の
-    # インスタンスのログを import 時点で切り詰めてしまっていた。
-    # それまでのログはメモリに溜め、ファイルを開いた時点でまとめて書き出す。
+    # ログファイルは「唯一のインスタンスと確定した後」に activate_log_file() で開く。
+    # それまでのログはメモリに溜め、開いた時点でまとめて書き出す。
     global _log_buffer_handler
     _log_buffer_handler = logging.handlers.MemoryHandler(
         capacity=5000, flushLevel=logging.CRITICAL + 1, target=None
@@ -428,16 +353,7 @@ logger = _setup_logger()
 
 
 def activate_log_file(truncate: bool = True):
-    """
-    ログファイルを開き、それまでメモリに溜めていたログを書き出す。
-
-    truncate=True  : 起動ごとに上書き（従来の挙動）。シングルインスタンス判定を
-                     通過し、自分が唯一のインスタンスだと確定した後に呼ぶこと。
-    truncate=False : 追記モード。判定前にクラッシュした場合など、他プロセスの
-                     ログを壊さずに記録だけ残したいときに使う。
-    2回目以降の呼び出しは何もしない。2個目のプロセスのように、判定前に終了する
-    場合はそもそも呼ばれず、ログファイルには一切触れない。
-    """
+    """ログファイルを開き、それまでメモリに溜めていたログを書き出す。"""
     global _log_file_active
     if _log_file_active:
         return
@@ -460,10 +376,7 @@ def activate_log_file(truncate: bool = True):
 
 
 def log(msg: str):
-    """
-    アプリケーション共通ログ関数。コンソール＋ファイルに出力。
-    [ERROR] / [WARN] プレフィックスでレベルを自動判定する。
-    """
+    """アプリケーション共通ログ関数。"""
     upper = msg.upper()
     if upper.startswith("[ERROR]"):
         logger.error(msg)
@@ -476,19 +389,11 @@ def log(msg: str):
 # =====================================================================
 # アトミックなファイル書き込み
 # =====================================================================
-# 1.3.1.0: 設定ファイル・広告ブロックフィルター等の書き込みに使う共通ヘルパー。
-# 一時ファイルに書き切って fsync してから os.replace() で差し替えるため、
-# 書き込み途中のクラッシュ・強制終了・別プロセスとの同時書き込みがあっても、
-# 本番ファイルが「途中まで書かれた壊れた状態」になることはない。
-# 一時ファイル名に PID とスレッドIDを含めるので、同一プロセス内の複数スレッド
-# （メインスレッドと広告ブロック更新スレッド等）が同時に書いても衝突しない。
+# 一時ファイルへ書いて fsync し、os.replace() で差し替える（途中で中断しても壊れた状態が残らない）。
+# 一時ファイル名に PID とスレッドIDを含め、複数スレッドが同時に書いても衝突しない。
 
 def replace_file_atomic(src, dst, attempts: int = 5, delay: float = 0.05):
-    """
-    os.replace() のリトライ付きラッパー。Windowsでは、ウイルス対策ソフトや
-    インデクサが一瞬ファイルを掴んでいるだけで PermissionError になることが
-    あるため、短い間隔で数回だけ再試行する。
-    """
+    """os.replace() のリトライ付きラッパー。"""
     import time as _time
     for i in range(attempts):
         try:
@@ -525,14 +430,7 @@ def atomic_write_text(path, text: str, encoding: str = "utf-8"):
 # =====================================================================
 
 class StrollonSettings:
-    """
-    設定ファイル（TOML / INI）ラッパー。
-
-    使い方:
-        val = settings.value("homepage", "https://www.google.com")
-        settings.setValue("homepage", "https://example.com")
-        settings.sync()
-    """
+    """設定ファイル（TOML / INI）ラッパー。"""
 
     DEFAULTS: dict = {
         "homepage":                     "strollon://start",
@@ -540,6 +438,7 @@ class StrollonSettings:
         "save_session":                 True,
         "search_engine":                2,  # 既定: DuckDuckGo
         "clear_on_exit":                False,
+        "close_tab_after_external_open": False,  # 他のブラウザで開いた後にタブを閉じる
         "do_not_track":                 True,
         "download_dir":                 "",
         "ask_download":                 True,
@@ -575,17 +474,9 @@ class StrollonSettings:
 
     def __init__(self):
         self._data: dict = {}
-        # 1.3.1.0: スレッド安全化。広告ブロック更新スレッドなどが setValue()/sync()
-        # を呼ぶ一方、メインスレッドも設定を書き換えるため、以前は
-        #   ・_data の変更と保存時のイテレーションが衝突して保存が失敗する
-        #   ・2スレッドの sync() が交錯し、古い内容で新しい内容を上書きする
-        # 可能性があった。ロックは2つに分け、役割を明確にしている。
-        #   _lock    : _data の読み書き・スナップショット取得を守る（保持は一瞬）
-        #   _io_lock : ファイルへの書き込み全体を直列化する（fsyncを含み長い）
-        # value() はロックを取らない。strollon:// の広告ブロック判定のように
-        # リクエスト毎にIOスレッドから呼ばれる経路が、ディスク書き込み
-        # (fsync)の完了待ちで止まらないようにするため（dict.get は
-        # GIL下で原子的なので安全）。ロック順序は常に _io_lock → _lock。
+        # ロックは2つ: _lock は _data の読み書き（一瞬）、_io_lock はファイル書き込み全体の直列化（fsync を含む）。
+        # value() はロックを取らない（IOスレッドからの呼び出しが fsync 待ちで止まらないように。dict.get は原子的）。
+        # ロック順序は常に _io_lock → _lock。
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
         self._load()
@@ -606,10 +497,7 @@ class StrollonSettings:
 
     def _load_ini(self, path: Path):
         import configparser
-        # 1.3.1.0: interpolation=None を指定。ConfigParser は既定で値中の "%" を
-        # 補間構文として扱うため、"%" を含む値（例: https://example.com/a%20b
-        # のようなURL）は読み込み時に InterpolationSyntaxError となり、設定
-        # ファイル全体が読めず全設定が既定値に戻る原因になり得た。
+        # interpolation=None: "%" を含む値（URLなど）で読み込みが失敗し、全設定が既定値に戻るのを防ぐ
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.read(str(path), encoding="utf-8")
         if cfg.has_section("strollon"):
@@ -621,43 +509,27 @@ class StrollonSettings:
     def _save_ini(self, path: Path, data: dict | None = None):
         import configparser
         import io
-        # 1.3.1.0: interpolation=None を指定。既定のままだと cfg.set() が
-        # "%" を含む値で ValueError を送出し、sync() 全体が失敗して「設定画面
-        # では保存成功に見えるのに、実際には何も保存されない」状態になっていた。
+        # interpolation=None: "%" を含む値で cfg.set() が失敗し、保存されなくなるのを防ぐ
         cfg = configparser.ConfigParser(interpolation=None)
         cfg.add_section("strollon")
-        # data にはロック下で取得したスナップショットが渡される（sync() 参照）。
-        # 直接呼ばれた場合のみ、その場でスナップショットを取る。
+        # data にはロック下のスナップショットが渡される。直接呼ばれた場合のみここで取る。
         if data is None:
             with self._lock:
                 data = dict(self._data)
         for k, v in data.items():
             cfg.set("strollon", k, str(v))
-        # 1.3.1.0: アトミック書き込み。以前は open(path, "w") で直接書いていた
-        # ため、書き込み途中の中断で設定ファイルが壊れ、次回起動時に
-        # 全設定が既定値へ戻ってしまうことがあった。
+        # アトミック書き込み（途中で中断しても設定ファイルが壊れない）
         buf = io.StringIO()
         cfg.write(buf)
         atomic_write_text(path, buf.getvalue())
 
     def value(self, key: str, default=None, type=None):  # noqa: A002
-        """
-        設定値を取得する。
-
-        Parameters
-        ----------
-        key     : 設定キー
-        default : DEFAULTS にキーがない場合のフォールバック値
-        type    : 変換先の型 (bool / int / str など)。
-                  引数名は QSettings との互換性のため "type" のままにしているが、
-                  内部では _type_ として参照し組み込み type() を隠さない。
-        """
+        """設定値を取得する。"""
         _type_ = type  # 組み込み type() を隠さないよう別名で参照
         fallback = self.DEFAULTS.get(key, default)
         raw = self._data.get(key, fallback)
         if _type_ is not None:
-            # raw が None（キーも DEFAULTS も default も None）の場合は
-            # 型変換せずそのまま fallback を返す
+            # raw が None の場合は型変換せず fallback を返す
             if raw is None:
                 return fallback
             try:
@@ -676,10 +548,7 @@ class StrollonSettings:
 
     def sync(self):
         path = self._current_path()
-        # スナップショット取得から書き込み完了までを _io_lock で直列化する。
-        # スナップショットを _io_lock の「内側」で取ることで、複数スレッドの
-        # sync() が重なっても、後から呼んだ側が常により新しい内容を書く
-        # （古いスナップショットが後から書き込まれて巻き戻る事態を防ぐ）。
+        # スナップショットは _io_lock の内側で取る（複数スレッドの sync() が重なっても、常に新しい内容が書かれる）。
         with self._io_lock:
             with self._lock:
                 # ブラウザバージョンを設定ファイルに記録（更新検出に使用）
@@ -853,19 +722,13 @@ def main():
     # ---- セグメンテーションフォルト等のネイティブクラッシュをログに記録 ----
     faulthandler.enable()
 
-    # 1.2.0.0-rc1: OSから渡された「生の」コマンドライン引数を、
-    # apply_chromium_flags_from_settings() が sys.argv に自前のChromium
-    # フラグを追記する前の時点で確保しておく。
-    # （既定のブラウザに指定された場合、Windowsは
-    #   "Strollon.exe" "<URL>" の形で起動する。argv[0] は実行ファイル名
-    #   なのでそれ以降だけを対象にする）
+    # apply_chromium_flags_from_settings() が sys.argv を組み直す前に、OSから渡された生のCLI引数を確保しておく。
     _cli_raw_args = list(sys.argv[1:])
 
     # ---- Python 未処理例外をログファイルに記録してから終了 ----
     def _excepthook(exc_type, exc_value, exc_tb):
-        # シングルインスタンス判定前のクラッシュでも記録が残るよう、まだ
-        # ログファイルが開かれていなければ追記モードで開く（他プロセスの
-        # ログを切り詰めないため truncate=False）。
+        # シングルインスタンス判定前のクラッシュも記録するため、ログ未オープンなら追記モードで開く
+        # （他プロセスのログを切り詰めない）。
         activate_log_file(truncate=False)
         msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         log(f"[CRITICAL] Unhandled exception:\n{msg}")
@@ -879,35 +742,35 @@ def main():
     # ---- 起動ヘッダー（コンソールのみ） ----
     print(f"{BROWSER_FULL_NAME}")
     print("\nCopyright (C) 2025-2026 ABATBeliever")
-    print("Strollon WebPage           | https://abatbeliever.net/software/bin/Strollon/")
-    print("Strollon Github Repository | https://github.com/ABATBeliever/Strollon/\n")
+    print("Strollon WebPage    | https://abatbeliever.net/software/bin/Strollon/")
+    print("Strollon Repository | https://github.com/ABATBeliever/Strollon/\n")
 
-    from browser import apply_chromium_flags_from_settings
-    apply_chromium_flags_from_settings()
+    from browser import apply_chromium_flags_from_settings, extract_temp_chromium_args
+
+    # --chromium-args="--a --b": 今回の起動限りの臨時Chromium引数。URL等のCLI引数と分離し、sys.argv からも除く。
+    _cli_raw_args, _temp_chromium_args = extract_temp_chromium_args(_cli_raw_args)
+    sys.argv[1:] = _cli_raw_args
+    apply_chromium_flags_from_settings(_temp_chromium_args)
 
     app = QApplication(sys.argv)
 
+    def _notify_temp_chromium_args(note: str = ""):
+        """1.4.0.0: 臨時のChromium引数が指定された旨を表示する（指定時のみ）。"""
+        if not _temp_chromium_args:
+            return
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(
+            None, "臨時のChromium引数",
+            "今回の起動のみ有効な Chromium 引数が登録されています\n"
+            + "\n".join(_temp_chromium_args) + note
+        )
+
     # =================================================================
-    # 1.2.0.0-rc1: シングルインスタンス化（実験的機能）
+    # シングルインスタンス化
     # =================================================================
-    # 既にStrollonが起動中であれば、CLI引数（あれば）をIPC経由で既存
-    # プロセスに渡し、この2個目のプロセスは即座に終了する。
-    # 何もせずに2個目のフルインスタンス（プロファイル・アドブロック
-    # エンジン・全タブ復元…）を起動してしまうと、既定のブラウザに
-    # 設定した状態でリンクをクリックするたびにプロセスが積み重なって
-    # しまうため、既定のブラウザ対応にはこれが実質必須になる。
-    #
-    # サーバー名は DATA_DIR のハッシュから生成する。ポータブル版と
-    # インストール版など、異なるDATA_DIRを使う複数の「別のStrollon」を
-    # 誤って同一視して混線させないため（＝別プロファイルは別インスタンス
-    # として独立に動作させる）。
-    #
-    # 通信内容: JSON配列（生のCLI引数のリスト）1行 + 改行。
-    # 中身の検証・スキームのホワイトリスト判定は、通常のCLI起動と全く
-    # 同じ resolve_cli_arg() / open_cli_targets() 側で行われるため、
-    # ここでのIPCメッセージ自体は「別プロセスが渡してきたCLI引数と
-    # 全く同じ扱い」＝信頼できない入力として扱われる。
-    # =================================================================
+    # 既に起動中なら、CLI引数を IPC で既存プロセスに渡してこのプロセスは終了する（既定のブラウザ対応に必須）。
+    # サーバー名は DATA_DIR のハッシュから作る（別プロファイルは別インスタンスとして独立に動く）。
+    # 受け取った引数は通常のCLI起動と同じく resolve_cli_arg() / open_cli_targets() で検証する（信頼できない入力）。
     from PySide6.QtNetwork import QLocalSocket
     import hashlib as _hashlib
     import json as _json
@@ -930,21 +793,15 @@ def main():
                 "Forwarded CLI args and exiting this process.")
         except Exception as e:
             log(f"[WARN] SingleInstance: failed to forward CLI args: {e}")
+        # 起動中のChromiumプロセスには引数を後から渡せない
+        _notify_temp_chromium_args(
+            "\n\nただし Strollon は既に起動中のため、この引数は適用されません。\n"
+            "一度すべての Strollon を終了してから起動し直してください。"
+        )
         sys.exit(0)
-    # 接続失敗＝起動中のインスタンスが無い（と思われる）ので、
-    # 自分がその唯一のインスタンスとして通常起動を続ける。
-    #
-    # 1.3.1.0 バグ修正（ASI-0014）: サーバーの起動（listen）は、以前は
-    # ウィンドウ・QWebEngineProfile一式を作り終えたあとで行っていた。
-    # そのため「ここまでの接続チェック」から「自分がlisten()する」までの
-    # 間（ウィンドウ生成には実測で数百ms〜かかる）に2個目のプロセスが
-    # 起動すると、2個目も同様に「既存インスタンスが無い」と誤認し、
-    # 同じ persistentStoragePath を指す QWebEngineProfile を2つの
-    # プロセスが同時に開いてしまい、Cookie（ログイン情報）や
-    # session.json（前回開いていたタブ）が破損することがあった。
-    # 特にファイル/URLの関連付けで開いた場合に再現しやすい。
-    # ここでウィンドウ・プロファイルより先にlisten()まで済ませることで、
-    # 競合の窓をこの関数呼び出し自体の一瞬にまで縮める。
+    # 接続失敗＝起動中のインスタンスなし。自分が唯一のインスタンスとして続行する。
+    # listen() はウィンドウ・プロファイル生成より前に済ませる。生成中に2個目が起動して同じ
+    # プロファイルを同時に開くと、Cookie や session.json が壊れることがあったため。
     from browser import start_single_instance_listener
     _single_instance_server, _single_instance_pending, _should_exit = \
         start_single_instance_listener(_SINGLE_INSTANCE_NAME)
@@ -954,12 +811,7 @@ def main():
     # =================================================================
     # ここから先は「自分が唯一のインスタンス」と確定している。
     # =================================================================
-    # 1.3.1.0 バグ修正: 以下の起動時クリーンアップ（PDFキャッシュ・シークレット
-    # キャッシュの削除）とログファイルの上書きは、以前はシングルインスタンス
-    # 判定より前に実行されていた。そのため、リンク経由などで2個目のプロセスが
-    # 起動されるたびに、判定で終了する前に「起動中のインスタンスが使用中の
-    # キャッシュ・ログ」が削除/切り詰められ、開いているPDFタブが再読み込みや
-    # 表示に失敗する不具合があった。必ず判定を通過した後に行うこと。
+    # 起動時のキャッシュ削除・ログ上書きは必ず判定の後に行う（先に行うと、起動中のインスタンスが使用中のものを消してしまう）。
     activate_log_file(truncate=True)
 
     # ---- PDFキャッシュを起動時にクリア（終了時にも closeEvent でクリアする）----
@@ -971,15 +823,7 @@ def main():
         log(f"[WARN] PDF cache clear failed: {e}")
 
     # ---- シークレットタブのPDFキャッシュ残留物を起動時にも削除 ----
-    # 1.1.0.0 でシークレットタブの QWebEngineProfile を完全オフレコ化した
-    # ため、Chromium側のCookie/LocalStorage/HTTPキャッシュはそもそも
-    # ディスクに書かれなくなった。ただし strollon-pdf:// ビューア用の
-    # PDFキャッシュ（INCOGNITO_CACHE_PATH）はStrollon独自の仕組みで
-    # ディスクに書く必要があるため、こちらは引き続き掃除が必要。
-    # closeEvent でも削除を試みているが、終了時点ではファイルハンドルが
-    # 残っていることがあり（特にWindows）、ignore_errors=True で失敗が
-    # 握りつぶされて残留することがあった。起動時（＝どのファイルも
-    # 開かれていないタイミング）にも必ず掃除することで削除漏れを解消する。
+    # closeEvent では開いたままのファイルがあり削除に失敗することがあるため、何も開かれていない起動時にも掃除する。
     import shutil as _shutil
     for _incognito_leftover in (INCOGNITO_CACHE_PATH,):
         try:
@@ -989,8 +833,7 @@ def main():
         except Exception as e:
             log(f"[WARN] Incognito leftover clear failed: {e}")
 
-    # strollon:// ハンドラ(IOスレッドから呼ばれる)がGUI操作を安全にメイン
-    # スレッドへ委譲できるよう、確実にメインスレッド上でここに初期化する。
+    # strollon:// ハンドラ(IOスレッドから呼ばれる)が GUI 操作をメインスレッドへ委譲できるよう、ここで初期化する。
     from browser import init_main_thread_invoker
     init_main_thread_invoker()
 
@@ -1016,11 +859,14 @@ def main():
     log(f"[INFO] Themes Dir   : {THEMES_DIR}")
     log(f"[INFO] Log File     : {LOG_FILE}")
     log(f"[INFO] Theme        : {theme_name}")
+    from browser import webengine_version_info
+    for _label, _value in webengine_version_info():
+        log(f"[INFO] {_label}: {_value}")
     if PDFJS_DIR.exists():
         log(f"[INFO] pdf.js Dir   : {PDFJS_DIR}")
     else:
         log(f"[WARN] pdf.js Dir not found: {PDFJS_DIR} "
-            f"(PDFファイルは内蔵ビューアではなく通常ダウンロードとして扱われます)")
+            f"(The PDF will simply be saved.)")
 
     # 初回起動 / バージョン更新: 設定ファイルにバージョンを記録
     # （restore_session より前に必ず sync して IS_UPDATED が次回 False になるよう保証する）
@@ -1038,18 +884,15 @@ def main():
     browser = VerticalTabBrowser()
     browser.show()
 
-    # 1.3.1.0: 先に確保しておいたシングルインスタンスサーバーの所有権と、
-    # サーバー起動からここまでの間に届いていたメッセージ（他プロセスから
-    # 転送されたCLI引数）を、このウィンドウへ引き継ぐ。
+    # 先に確保したシングルインスタンスサーバーと、起動中に届いたメッセージ（転送されたCLI引数）をこのウィンドウへ引き継ぐ。
     browser.adopt_single_instance_server(_single_instance_server, _single_instance_pending)
 
-    # 1.2.0.0-rc1: コマンドライン引数（既定のブラウザとして起動された
-    # 場合のURL/ファイルパス等）を解釈して開く。
-    # restore_session() は VerticalTabBrowser.__init__() 内で既に実行
-    # 済みのため、通常起動時のタブ復元/ホームページ表示を妨げない
-    # （CLI引数が無ければ何もしない＝従来通りの挙動を維持）。
+    # コマンドライン引数（既定のブラウザとして起動された場合のURL/ファイルパス等）を開く。引数が無ければ何もしない。
     if _cli_raw_args:
         browser.open_cli_targets(_cli_raw_args)
+
+    # 臨時のChromium引数が指定されていた場合のみ、その旨を表示する
+    _notify_temp_chromium_args()
 
     sys.exit(app.exec())
 

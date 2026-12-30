@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -e
 
-VERSION="${1:?バージョン番号を指定してください（例: 1.3.1.1）}"
-ARCH="${2:-amd64}"                                  # .deb向け: amd64 / arm64 等
-RPM_ARCH="$([ "${ARCH}" = amd64 ] && echo x86_64 || echo "${ARCH}")"
+VERSION="${1:?バージョン番号を指定してください（例: 1.4.0.0）}"
+ARCH="amd64"                                        # .deb / ディレクトリ名・ファイル名の表記
+RPM_ARCH="x86_64"                                   # .rpm の表記
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -24,8 +24,6 @@ DESCRIPTION="Strollon WebBrowser"
 # ---------------------------------------------------------------------
 # 出力ディレクトリ構成
 # ---------------------------------------------------------------------
-# 以前は生成物を全てROOT_DIR直下に平置きしていたが、形式ごとに
-# ディレクトリを分けて配布しやすくする。
 #   <ARCH>-bin/AppImage/  ... Strollon-x64.AppImage 一式
 #   <ARCH>-bin/deb/       ... .deb 一式
 #   <ARCH>-bin/rpm/       ... .rpm 一式
@@ -39,8 +37,7 @@ mkdir -p "$DIST_APPIMAGE" "$DIST_DEB" "$DIST_RPM" "$DIST_TARBALL"
 
 APPIMAGE_OUTPUT="$DIST_APPIMAGE/Strollon-x64.AppImage"
 
-# 各出力ディレクトリに同梱するドキュメント（LICENSE変数とは別名にして
-# 上のRPM spec用文字列と衝突しないようにしている）
+# 各出力ディレクトリに同梱するドキュメント
 LICENSE_FILE="$ROOT_DIR/LICENSE"
 RELEASE_NOTE_FILE="$ROOT_DIR/ReleaseNote.txt"
 README_FILE="$ROOT_DIR/README.TXT"
@@ -131,10 +128,8 @@ fi
 echo "[INFO] desktop source: $DESKTOP_SRC"
 echo "[INFO] icon source   : $ICON_SRC"
 
-# AppImage単体では .desktop がどこにも自動配置されないため、README記載の
-# 手動デスクトップ統合手順で使えるよう .desktop / アイコンをそのまま同梱する
-# （Exec= はまだ "Strollon %U" のままなので、ユーザー側でAppImageの実際の
-# パスに書き換えてもらう前提。README.TXT の手順を参照）。
+# AppImage 単体では .desktop が自動配置されないため、手動統合用に .desktop / アイコンを同梱する
+# （Exec= の書き換え手順は README.TXT を参照）。
 cp "$DESKTOP_SRC" "$DIST_APPIMAGE/Strollon.desktop"
 cp "$ICON_SRC" "$DIST_APPIMAGE/Strollon.png"
 copy_release_docs "$DIST_APPIMAGE"
@@ -252,6 +247,49 @@ mkdir -p "$PKG_ROOT/usr/bin"
 ln -sf "$INSTALL_PREFIX/$BIN_NAME" "$PKG_ROOT/usr/bin/$APP_NAME"
 echo "[INFO] ステージング完了: $PKG_ROOT"
 
+# ---------------------------------------------------------------------
+# .deb の依存パッケージ（amd64）
+# ---------------------------------------------------------------------
+# `sudo apt install ./strollon_*.deb` が、Depends の不足パッケージを自動で入れる（`dpkg -i` 単体は依存を解決しない）。
+# 一覧は PySide6 6.12.1 の wheel 同梱ライブラリの NEEDED（readelf -d）から作成。Qt を上げたら再確認すること。
+# 旧名のまま書けば、t64 移行（Ubuntu 24.04 / Debian 13 以降）の前後どちらでも解決できる（t64 版が旧名を Provides する）。
+# libasound2 だけは新旧を "|" で併記する。
+# fuse3 は不要（FUSE を使うのは AppImage のみ）。
+DEB_DEPENDS=(
+    # --- glibc の下限 ---
+    "libc6 (>= 2.34)"
+    # --- Qt の xcb プラットフォームプラグイン（X11セッション）---
+    libxcb-cursor0 libxkbcommon-x11-0
+    libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0
+    libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0
+    libxcb-sync1 libxcb-xfixes0 libxcb-xkb1 libxcb-glx0
+    libxcb1 libx11-6 libx11-xcb1 libxcb-util1
+    # --- Qt の Wayland プラットフォームプラグイン（Waylandセッション）---
+    libwayland-client0 libwayland-cursor0 libwayland-egl1
+    # --- Qt 本体 ---
+    libfontconfig1 libfreetype6 libglib2.0-0 libbrotli1 libzstd1 libgssapi-krb5-2
+    libxkbcommon0 libgl1 libglx-mesa0 libegl1
+    libglu1-mesa      # NEEDED には現れないが、動作確認済みの一覧にあったため維持（不要なら外せる）
+    # --- QtWebEngine (Chromium) ---
+    libnspr4 libnss3 libgbm1 libxkbfile1
+    libxcomposite1 libxdamage1 libxfixes3 libxrandr2
+    libxext6 libxtst6 libxcb-dri3-0 libdbus-1-3 libexpat1 libudev1
+    # NEEDED には現れないが、動作確認済みの一覧にあったため維持（未検証）
+    libatk1.0-0 libatk-bridge2.0-0 libcups2 libgtk-3-0
+    "libasound2t64 | libasound2"
+)
+# 文字化け対策（Recommends は apt が既定で入れる。fc-cache は不要）
+# libnotify-bin はデスクトップ通知用（アプリが notify-send を呼ぶ）
+DEB_RECOMMENDS=( fonts-noto-cjk libnotify-bin )
+# 診断用（glxinfo など）。動作には不要なので Suggests にとどめる
+DEB_SUGGESTS=( mesa-utils )
+
+join_comma() {
+    local out="" x
+    for x in "$@"; do out+="${out:+, }$x"; done
+    printf '%s' "$out"
+}
+
 echo "[INFO] .deb をビルド中 (dpkg-deb)..."
 DEB_ROOT="$WORK_DIR/deb_root"
 cp -a "$PKG_ROOT" "$DEB_ROOT"
@@ -264,6 +302,9 @@ Section: web
 Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
+Depends: $(join_comma "${DEB_DEPENDS[@]}")
+Recommends: $(join_comma "${DEB_RECOMMENDS[@]}")
+Suggests: $(join_comma "${DEB_SUGGESTS[@]}")
 Maintainer: $MAINTAINER
 Homepage: $URL
 Description: $DESCRIPTION
@@ -272,6 +313,45 @@ DEB_OUT="$DIST_DEB/${APP_NAME}_${VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
 echo "[INFO] .deb: $DEB_OUT ($(du -h "$DEB_OUT" | cut -f1))"
 copy_release_docs "$DIST_DEB"
+
+# ---------------------------------------------------------------------
+# .rpm の依存（Requires）
+# ---------------------------------------------------------------------
+# パッケージ名はディストリごとに違うため、共有ライブラリの soname で書く（dnf / zypper が提供元を探して入れる）。
+# 一覧の根拠は deb と同じ。64bit は末尾に "()(64bit)" が必要（例: libxcb-cursor.so.0()(64bit)）。
+RPM_SONAMES=(
+    # --- Qt の xcb プラットフォームプラグイン（X11セッション）---
+    libxcb-cursor.so.0 libxkbcommon-x11.so.0
+    libxcb-icccm.so.4 libxcb-image.so.0 libxcb-keysyms.so.1 libxcb-randr.so.0
+    libxcb-render-util.so.0 libxcb-render.so.0 libxcb-shape.so.0 libxcb-shm.so.0
+    libxcb-sync.so.1 libxcb-xfixes.so.0 libxcb-xkb.so.1
+    libxcb-glx.so.0 libxcb.so.1 libX11.so.6 libX11-xcb.so.1 libxcb-util.so.1
+    # --- Qt の Wayland プラットフォームプラグイン（Waylandセッション）---
+    libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1
+    # --- Qt 本体 ---
+    libfontconfig.so.1 libfreetype.so.6 libglib-2.0.so.0 libgthread-2.0.so.0
+    libbrotlidec.so.1 libzstd.so.1 libgssapi_krb5.so.2
+    libxkbcommon.so.0 libGL.so.1 libEGL.so.1
+    # --- QtWebEngine (Chromium) ---
+    libnspr4.so libnss3.so libnssutil3.so libsmime3.so libgbm.so.1 libxkbfile.so.1
+    libXcomposite.so.1 libXdamage.so.1 libXfixes.so.3 libXrandr.so.2
+    libXext.so.6 libXtst.so.6 libxcb-dri3.so.0 libdbus-1.so.3 libexpat.so.1
+    libudev.so.1 libasound.so.2
+    # NEEDED には現れないが、動作確認済みの一覧にあったため維持（未検証）
+    libatk-1.0.so.0 libatk-bridge-2.0.so.0 libcups.so.2 libgtk-3.so.0 libGLU.so.1
+)
+RPM_SO_SUFFIX="()(64bit)"
+RPM_REQUIRES=""
+for _so in "${RPM_SONAMES[@]}"; do
+    RPM_REQUIRES+="Requires: ${_so}${RPM_SO_SUFFIX}"$'\n'
+done
+# glibc の下限（wheel の最大 GLIBC シンボルから算出）。古いディストリでは入れられないようにする。
+# バージョン付きシンボルの書式は "(64bit)" のみ。
+RPM_REQUIRES+="Requires: libc.so.6(GLIBC_2.34)(64bit)"$'\n'
+# 文字化け対策。Recommends は存在しない名前でもエラーにならず無視される（名前は RHEL 系で確認。他は README で案内）。
+RPM_REQUIRES+="Recommends: google-noto-sans-cjk-fonts"$'\n'
+# デスクトップ通知用。パッケージ名はディストリごとに違うため、コマンドのパスで書く。
+RPM_REQUIRES+="Recommends: /usr/bin/notify-send"$'\n'
 
 echo "[INFO] .rpm をビルド中 (rpmbuild)..."
 RPM_TOPDIR="$WORK_DIR/rpmbuild"
@@ -285,7 +365,7 @@ Summary: $DESCRIPTION
 License: $LICENSE
 URL: $URL
 BuildArch: $RPM_ARCH
-
+${RPM_REQUIRES}
 %description
 $DESCRIPTION
 
@@ -307,10 +387,60 @@ cp "$BUILT_RPM" "$RPM_OUT"
 echo "[INFO] .rpm: $RPM_OUT ($(du -h "$RPM_OUT" | cut -f1))"
 copy_release_docs "$DIST_RPM"
 
+# ---------------------------------------------------------------------
+# AppImage 用の依存インストールスクリプト
+# ---------------------------------------------------------------------
+# AppImage は依存を宣言できないため、deb / rpm と同じ一覧から生成して同梱する。
+DEPS_OUT="$DIST_APPIMAGE/install-deps.sh"
+RPM_CAPS=()
+for _so in "${RPM_SONAMES[@]}"; do RPM_CAPS+=("${_so}${RPM_SO_SUFFIX}"); done
+{
+    cat <<'DEPS_HEAD'
+#!/usr/bin/env bash
+# Strollon AppImage の実行に必要なパッケージをインストールする
+#   使い方: bash install-deps.sh
+set -e
+DEPS_HEAD
+    declare -p DEB_DEPENDS DEB_RECOMMENDS RPM_CAPS
+    cat <<'DEPS_BODY'
+
+SUDO=""
+[ "$(id -u)" -eq 0 ] || SUDO="sudo"
+
+if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update
+    pkgs=(fuse3 "${DEB_RECOMMENDS[@]}")
+    for entry in "${DEB_DEPENDS[@]}"; do
+        case "$entry" in libc6*) continue ;; esac
+        # "a | b" はインストールできる方を選ぶ
+        IFS='|' read -ra names <<< "$entry"
+        chosen="${names[0]// /}"
+        for name in "${names[@]}"; do
+            if apt-get -s install "${name// /}" >/dev/null 2>&1; then
+                chosen="${name// /}"
+                break
+            fi
+        done
+        pkgs+=("$chosen")
+    done
+    $SUDO apt-get install "${pkgs[@]}"
+elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install fuse3 /usr/bin/notify-send "${RPM_CAPS[@]}"
+elif command -v zypper >/dev/null 2>&1; then
+    $SUDO zypper install fuse3 /usr/bin/notify-send "${RPM_CAPS[@]}"
+else
+    echo "対応していないパッケージマネージャーです (apt / dnf / zypper のみ)" >&2
+    exit 1
+fi
+DEPS_BODY
+} > "$DEPS_OUT"
+chmod +x "$DEPS_OUT"
+echo "[INFO] 依存インストールスクリプト: $DEPS_OUT"
+
 echo ""
 echo "======================================================================"
 echo "[INFO] Build Success! 生成物一覧 ($DIST_DIR):"
-echo "  - AppImage/$(basename "$APPIMAGE_OUTPUT")  (+ Strollon.desktop, Strollon.png, LICENSE, ReleaseNote.txt, README.TXT)"
+echo "  - AppImage/$(basename "$APPIMAGE_OUTPUT")  (+ install-deps.sh, Strollon.desktop, Strollon.png, LICENSE, ReleaseNote.txt, README.TXT)"
 echo "  - tarball/$(basename "$TARBALL_OUT")  (+ LICENSE, ReleaseNote.txt, README.TXT)"
 echo "  - deb/$(basename "$DEB_OUT")  (+ LICENSE, ReleaseNote.txt, README.TXT)"
 echo "  - rpm/$(basename "$RPM_OUT")  (+ LICENSE, ReleaseNote.txt, README.TXT)"

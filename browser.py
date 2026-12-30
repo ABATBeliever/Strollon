@@ -1,7 +1,5 @@
-"""
-Strollon Browser - メインブラウザウィンドウ
-縦タブブラウザの実装、カスタムWebEnginePage、タブアイテム
-"""
+"""Strollon Browser - メインブラウザウィンドウ
+縦タブブラウザの実装、カスタムWebEnginePage、タブアイテム"""
 
 import re
 import sys
@@ -11,18 +9,13 @@ from urllib.parse import quote_plus
 # =====================================================================
 # Chromium フラグ設定（QApplication より前に設定する必要がある）
 # =====================================================================
-# QCoreApplication.setAttribute より前、かつ QApplication 生成前に
-# sys.argv に追加する方式で Chromium コマンドラインスイッチを渡す。
-# ここではモジュールインポート時に設定する。
-# =====================================================================
+# QApplication 生成前に sys.argv の "--webEngineArgs" より後ろへ置く方式で Chromium コマンドラインスイッチを渡す。
 
 
 # =====================================================================
 # Chromium フラグ定義（設定から読み込んで適用）
 # =====================================================================
-# フラグは QApplication 生成前に sys.argv へ追加する必要がある。
-# StrollonBrowser.py の main() から呼び出す。
-# =====================================================================
+# Strollon.py の main() から、QApplication 生成前に呼ぶ。
 
 # 設定キー → (フラグ文字列, 説明)
 CHROMIUM_FLAGS: dict[str, tuple[str, str]] = {
@@ -52,29 +45,113 @@ _STROLLON_SETTINGS_ALLOWED_KEYS = frozenset({
     "enable_javascript", "open_pdf_in_viewer", "allow_fullscreen", "auto_load_images",
     "enable_hardware_acceleration", "ua_preset", "ua_custom", "adblock_enabled",
     "theme", "chromium_custom_args", "fixed_tab_width", "fixed_tab_width_px",
-    "window_title_page_only",
+    "window_title_page_only", "close_tab_after_external_open",
 }) | frozenset(CHROMIUM_FLAGS.keys())
 
 
-def apply_chromium_flags_from_settings():
-    """
-    設定ファイル (config.toml / config.ini) から各フラグの有効/無効を読み取り、有効なものだけ sys.argv に追加する。
-    QApplication 生成前に StrollonBrowser.py の main() から呼ぶこと。
+_TEMP_CHROMIUM_ARGS_OPTION = "--chromium-args"
+
+
+def extract_temp_chromium_args(argv: list) -> tuple:
+    """起動引数から「--chromium-args="--a --b"」を取り出す。"""
+    remaining: list = []
+    raw_values: list = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith(_TEMP_CHROMIUM_ARGS_OPTION + "="):
+            raw_values.append(a.split("=", 1)[1])
+        elif a == _TEMP_CHROMIUM_ARGS_OPTION:
+            if i + 1 < len(argv) and argv[i + 1].lstrip().startswith("-"):
+                raw_values.append(argv[i + 1])
+                i += 1
+            # 値が無い／次がURL等の場合は、オプション自体だけを捨てる
+        else:
+            remaining.append(a)
+        i += 1
+
+    tokens: list = []
+    for raw in raw_values:
+        for tok in raw.strip().strip('"').split():
+            if tok.startswith("--") and tok not in tokens:
+                tokens.append(tok)
+    return remaining, tokens
+
+
+def _merge_feature_switches(flags: list) -> list:
+    """Chromium は同じスイッチが複数あると最後の1つしか使わないため、機能の有効/無効指定は1つにまとめる。"""
+    merged: list = []
+    features: dict = {}
+    for flag in flags:
+        name, sep, value = flag.partition("=")
+        if sep and name in ("--enable-features", "--disable-features"):
+            bucket = features.setdefault(name, [])
+            for v in value.split(","):
+                if v and v not in bucket:
+                    bucket.append(v)
+        elif flag not in merged:
+            merged.append(flag)
+    return merged + [f"{name}={','.join(v)}" for name, v in features.items() if v]
+
+
+def apply_chromium_flags_from_settings(temp_args=None):
+    """設定ファイル・コマンドライン・臨時指定の Chromium フラグを集め、sys.argv を組み直す。
+
+    QtWebEngine は "--webEngineArgs" より前の引数を Chromium に渡さない。
+    QApplication 生成前に呼ぶこと。
     """
     from constants import settings as s, log
+    import os as _os
     applied = []
+    flags: list = []
+
+    # ハードウェアアクセラレーションがOFFのときはソフトウェア描画にする
+    # （GPU/ドライバが非対応の環境で、表示領域が真っ黒になる問題の回避）。
+    if not s.value("enable_hardware_acceleration", True, type=bool):
+        _os.environ.setdefault("QT_QUICK_BACKEND", "software")
+        flags += ["--disable-gpu", "--disable-gpu-compositing"]
+        applied.append("software_rendering")
+
     for key, (flag_str, _desc) in CHROMIUM_FLAGS.items():
         if s.value(key, False, type=bool):
-            for token in flag_str.split():
-                if token not in sys.argv:
-                    sys.argv.append(token)
+            flags += flag_str.split()
             applied.append(key)
-    # カスタム引数（自由記述）を追加
+
+    # カスタム引数（自由記述）
     custom_args_raw = s.value("chromium_custom_args", "", type=str) or ""
     for token in custom_args_raw.split():
-        if token and token not in sys.argv:
-            sys.argv.append(token)
+        if token == "--webEngineArgs":
+            continue
+        if token.startswith("--"):
+            flags.append(token)
             applied.append(f"custom:{token}")
+        else:
+            log(f"[WARN] Chromium custom arg ignored (not a --switch): {token!r}")
+
+    # コマンドラインの "--xxx" も Chromium フラグとして扱う。
+    # それ以外（URL や "-platform" などの Qt オプション）は前に残す。
+    rest = []
+    for arg in sys.argv[1:]:
+        if arg == "--webEngineArgs":
+            continue
+        if arg.startswith("--") and len(arg) > 2:
+            flags.append(arg)
+            applied.append(f"cli:{arg}")
+        else:
+            rest.append(arg)
+
+    # 起動引数 --chromium-args による臨時の引数（今回限り）。後ろに置いて優先させる。
+    for token in (temp_args or []):
+        if token != "--webEngineArgs":
+            flags.append(token)
+            applied.append(f"temp:{token}")
+
+    flags = _merge_feature_switches(flags)
+    # GPUを無効化するときは、指定元にかかわらずQt側もソフトウェア描画にそろえる
+    if "--disable-gpu" in flags:
+        _os.environ.setdefault("QT_QUICK_BACKEND", "software")
+    sys.argv[1:] = rest + (["--webEngineArgs", *flags] if flags else [])
+
     if applied:
         log(f"[INFO] Chromium flags applied: {', '.join(applied)}")
     else:
@@ -129,10 +206,7 @@ def _register_strollon_scheme():
         QWebEngineUrlScheme.LocalScheme |
         QWebEngineUrlScheme.LocalAccessAllowed |
         QWebEngineUrlScheme.ContentSecurityPolicyIgnored |
-        # 1.0.1.0: 内部ページの「即時保存」処理を img.src 頼みの発火から
-        # fetch() ベースに置き換えるために追加（strollon-pdf:// と同じ理由）。
-        # CorsEnabled/FetchApiAllowed が無いと、custom scheme に対する
-        # fetch()/XHR がそもそも許可されない。
+        # CorsEnabled/FetchApiAllowed が無いと、custom scheme への fetch()/XHR が許可されない（内部ページの即時保存で使用）。
         QWebEngineUrlScheme.CorsEnabled |
         QWebEngineUrlScheme.FetchApiAllowed
     )
@@ -147,16 +221,9 @@ register_pdf_scheme()
 # =====================================================================
 # strollon:// 内部ページのセキュリティ基盤
 # =====================================================================
-#   1. アクショントークン: 状態変更を伴うエンドポイント(設定保存・削除・
-#      クリアなど)はすべて、プロセス起動時に生成した秘密トークンを
-#      クエリパラメータ `_t` として要求する。外部Webページはこの値を
-#      知り得ないため、img/location.href によるCSRF的な呼び出しを防ぐ。
-#   2. オリジン検証: リクエストの発行元(job.requestInitiator())が
-#      strollon:// 自身、またはユーザー操作由来（initiatorなし）で
-#      ない場合は、状態変更エンドポイントへのアクセスを拒否する。
-#      トークンとオリジン検証は独立した二重の防御であり、片方が
-#      何らかの理由で回避されてももう片方が守る設計。
-# =====================================================================
+# 1. アクショントークン: 状態変更を伴うエンドポイントは、起動時に生成した秘密トークン（クエリ `_t`）を要求する（CSRF対策）。
+# 2. オリジン検証: 要求元 job.requestInitiator() が strollon:// 自身またはユーザー操作由来でなければ、状態変更を拒否する。
+# 二重の防御で、片方が回避されてももう片方が守る。
 
 import secrets as _secrets
 import hmac as _hmac
@@ -177,11 +244,7 @@ def _verify_action_token(url: "QUrl") -> bool:
 
 
 def _verify_request_origin(job: "QWebEngineUrlRequestJob") -> bool:
-    """
-    リクエスト発行元が strollon:// 自身、またはユーザー操作由来（initiatorなし）
-    であることを検証する。外部Webページからの strollon:// への直接リクエスト
-    （img/fetch/トップレベルナビゲーション等）はここで弾かれる。
-    """
+    """リクエスト発行元が strollon:// 自身、またはユーザー操作由来（initiatorなし）であることを検証する。"""
     try:
         initiator = job.requestInitiator()
     except Exception:
@@ -212,18 +275,9 @@ def _reject_job(job: "QWebEngineUrlRequestJob", reason: str, url: "QUrl"):
 # =====================================================================
 # メインスレッドへの安全な処理委譲
 # =====================================================================
-# QWebEngineUrlSchemeHandler.requestStarted() は Qt WebEngine の実装上、
-# GUIメインスレッドではなく IOスレッド（Chromiumのネットワークスレッド）から
-# 呼び出される。にもかかわらず StrollonSchemeHandler は QFileDialog を
-# 開いたり、history_manager / bookmark_manager / apply_settings() など
-# GUIオブジェクトに触れる処理を直接行っており、未定義動作やクラッシュの
-# 原因になり得た（UpdateChecker(QThread)はシグナル経由で正しく実装されていた
-# のと対照的に、こちらは "Qtの内部関数を直接叩いている" 状態だった）。
-#
-# BlockingQueuedConnection を使い、実際の処理はメインスレッドで実行して
-# 結果だけをIOスレッドに返す。メインスレッドから呼ばれた場合はそのまま
-# 直接実行する（余計なオーバーヘッド・デッドロックを避けるため）。
-# =====================================================================
+# requestStarted() は GUI メインスレッドではなく IOスレッド（Chromiumのネットワークスレッド）から呼ばれる。
+# GUI オブジェクトに触れる処理は BlockingQueuedConnection でメインスレッドに委譲し、結果だけ返す。
+# メインスレッドから呼ばれた場合は直接実行する（デッドロック回避）。
 
 from PySide6.QtCore import QObject, Signal as _Signal, Qt as _Qt_ns, QThread as _QThread
 
@@ -260,69 +314,24 @@ _main_thread_invoker: "_MainThreadInvoker | None" = None
 
 
 def init_main_thread_invoker():
-    """
-    QApplication 生成直後（＝確実にメインスレッド上）に一度だけ呼ぶこと。
-    ここで生成しておかないと、初回呼び出しがたまたまIOスレッドから来た場合に
-    _MainThreadInvoker 自身がIOスレッド所属になってしまい、
-    BlockingQueuedConnection によるメインスレッドへの委譲が機能しなくなる。
-    """
+    """QApplication 生成直後（＝確実にメインスレッド上）に一度だけ呼ぶこと。"""
     global _main_thread_invoker
     if _main_thread_invoker is None:
         _main_thread_invoker = _MainThreadInvoker()
 
 
 def run_on_main_thread(fn):
-    """
-    fn を必ずGUIメインスレッドで実行し、その戻り値を返す。
-    呼び出し元がどのスレッドであっても安全に使える。
-    """
+    """fn を必ずGUIメインスレッドで実行し、その戻り値を返す。"""
     global _main_thread_invoker
     if _main_thread_invoker is None:
-        # init_main_thread_invoker() が呼ばれていない場合のフォールバック。
-        # ここに到達すること自体が想定外だが、安全側に倒して生成する。
+        # init_main_thread_invoker() 未呼び出し時のフォールバック（想定外だが、安全側に倒して生成する）。
         log("[WARN] _main_thread_invoker not initialized before use; creating lazily")
         _main_thread_invoker = _MainThreadInvoker()
     return _main_thread_invoker.call(fn)
 
 
 def start_single_instance_listener(server_name: str):
-    """
-    1.3.1.0: シングルインスタンス機構のサーバー起動（早期版）。
-
-    バグ修正（ASI-0014）: 以前は VerticalTabBrowser のメソッドとして、
-    ウィンドウ・QWebEngineProfile 一式を作り終えたあとで listen() して
-    いた。このため「既存インスタンスが無いことを確認 → 自分がlisten()
-    するまで」の間（ウィンドウ生成には実測で数百ms〜かかる）に2個目の
-    プロセスが起動すると、2個目も同様に「既存インスタンスが無い」と
-    誤認し、同じ persistentStoragePath を指す QWebEngineProfile を
-    2つのプロセスが同時に開いてしまっていた。
-    Qt公式ドキュメント（QWebEngineProfileBuilder）でも、同じ保存先を
-    指す複数プロファイルの同時使用は "can lead to corrupted browser
-    cache" と明記されている。実際にCookie（ログイン情報）が消える、
-    session.json（前回開いていたタブ）が壊れて復元されない、という
-    形で症状が出ていた。特にファイル/URLの関連付けで開いた場合に
-    再現しやすい（OS側の挙動によりほぼ同時に複数プロセスが起動し
-    得るため）。
-
-    この関数は、ウィンドウ・プロファイルを一切作る前、main() のごく
-    早い段階（「既存インスタンスへの接続」チェックの直後）で呼ぶこと。
-    listen() さえ済ませてしまえば「唯一のインスタンス」の座を実際に
-    確保できるため、競合の窓をこの関数の数行分だけに縮められる。
-
-    戻り値: (server, pending_messages, should_exit)
-      - server: listen()に成功した QLocalServer。以後
-        VerticalTabBrowser.adopt_single_instance_server() で実際の
-        ウィンドウへ所有権を引き継ぐこと。listen()に失敗し、かつ
-        既存インスタンスも見つからなかった場合は None
-        （シングルインスタンス機構なしで、保護されないまま続行する）。
-      - pending_messages: サーバー起動からウィンドウ生成までの間に
-        届いていたメッセージ（生の1行）のリスト。
-        adopt_single_instance_server() で再生させること。
-      - should_exit: True の場合、この一瞬の競合で別プロセスに
-        「唯一のインスタンス」の座を取られたことを意味する。呼び出し
-        側はウィンドウ・プロファイルを一切作らずに、この時点で
-        sys.exit(0) すること（何も作っていないので後始末は不要）。
-    """
+    """シングルインスタンス機構のサーバー起動（早期版）。"""
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
     server = QLocalServer()
@@ -353,20 +362,9 @@ def start_single_instance_listener(server_name: str):
         log(f"[INFO] SingleInstance: server listening as {server_name!r}")
         return server, pending_messages, False
 
-    # listen()に失敗した。「本当に別プロセスが生きてlisten中」なのか、
-    # 「前回の異常終了等で残った古いソケット/名前付きパイプの残骸」
-    # なのかを、removeServer()でいきなり掃除する前にまず区別する。
-    #
-    # 1.3.1.0: 以前はここで無条件に QLocalServer.removeServer() を
-    # 先に呼んでから listen() していたが、これだと「別プロセスが実際に
-    # 生きてlisten中」の場合でも、そのソケットのパス自体を問答無用で
-    # 削除してしまう。生きているそのプロセス自身はソケットが消えた
-    # ことに気付かないまま動き続けるため、「ウィンドウは表示されて
-    # 動いているのに、以後IPC経由では誰からも二度と見つけられない
-    # インスタンス」を作ってしまいかねない。そこでまずクライアントと
-    # して接続を試み、応答があれば本当に生きた別プロセスだと判断して
-    # 何も壊さずに自分がここで退く。応答が無い場合にのみ「古い残骸」と
-    # みなして掃除する。
+    # listen() に失敗。生きた別プロセスなのか、異常終了で残った古いソケットなのかを区別する。
+    # まずクライアントとして接続を試し、応答があれば生きた別プロセスとして何も壊さずに退く。
+    # 応答が無い場合にのみ、古い残骸として掃除する。
     log(f"[WARN] SingleInstance: listen() failed: {server.errorString()}")
     retry = QLocalSocket()
     retry.connectToServer(server_name)
@@ -376,10 +374,8 @@ def start_single_instance_listener(server_name: str):
         retry.disconnectFromServer()
         return None, [], True
 
-    # 生きた別プロセスへの接続もできない＝古いソケットの残骸である
-    # 可能性が高い。ここで初めて掃除してから、もう一度だけ listen()
-    # を試みる（Windowsの名前付きパイプでは基本的に不要だが、
-    # Linux/macOSのUnixドメインソケットではこの掃除が必要になり得る）。
+    # 生きた別プロセスはいない＝古いソケットの残骸の可能性が高い。掃除してもう一度だけ listen() する
+    # （Unixドメインソケットで必要になりうる。Windowsの名前付きパイプでは基本的に不要）。
     log("[WARN] SingleInstance: no live instance found either; "
         "assuming a stale socket and retrying after cleanup.")
     QLocalServer.removeServer(server_name)
@@ -393,17 +389,37 @@ def start_single_instance_listener(server_name: str):
     return None, [], False
 
 
-def _build_welcome_html(version_name: str, install: bool, linux_package_kind=None) -> str:
-    """
-    strollon://welcome 用HTML。
-    「次へ/戻る」ウィザード形式。
-    """
+def _resolve_start_target(homepage: str) -> str:
+    """strollon://welcome の「完了」後に開く場所を、スタートページ（ホームページ）の設定から決める。"""
+    fallback = "strollon://start"
+    hp = (homepage or "").strip()
+    if not hp:
+        return fallback
+    low = hp.lower()
+    if low.startswith("strollon://"):
+        return fallback if low.startswith("strollon://welcome") else hp
+    if low.startswith(("http://", "https://")):
+        return hp
+    if "://" in hp or " " in hp:
+        return fallback          # 未対応スキーム・検索語らしきものは使わない
+    # ":" はポート番号だけ許可する（"javascript:..." などを https:// 付きにしない）
+    authority = re.split(r"[/?#]", hp, maxsplit=1)[0]
+    if ":" in authority and not re.fullmatch(r"[^:]+:\d+", authority):
+        return fallback
+    if "." in hp:
+        return "https://" + hp   # スキーム省略（example.com 等）
+    return fallback
+
+
+def _build_welcome_html(version_name: str, install: bool, linux_package_kind=None,
+                        start_url: str = "strollon://start") -> str:
+    """strollon://welcome 用HTML。"""
+    import json as _json
+    # <script> 内へ安全に埋め込む（</script> での脱出防止）
+    start_url_js = _json.dumps(start_url).replace("</", "<\\/")
     mode_label = "インストール版 (XDG)" if install else "ポータブル版"
 
-    # 1.3.0.0: strollon://about にのみ表示していたLinux版の配布形式
-    # （AppImage / パッケージ版）を、strollon://welcome の「準備完了」
-    # スライドにも表示する。Linux以外では linux_package_kind が None
-    # のため、この行自体が出力されない。
+    # Linux版の配布形式を「準備完了」スライドにも表示する（Linux以外は None のため出力されない）。
     package_kind_row = ""
     if linux_package_kind:
         package_kind_row = f'<tr><th>配布形式</th><td>{linux_package_kind}</td></tr>'
@@ -682,10 +698,10 @@ def _build_welcome_html(version_name: str, install: bool, linux_package_kind=Non
 
       <div class="slide active" id="slide0">
         <div class="slide-heading">
-          <h1>Strollon Browser へようこそ</h1>
+          <h1>Strollon WebBrowser へようこそ</h1>
         </div>
         <p class="welcome-text">
-          <b>Strollon Browser {version_name}</b> がインストール、または更新されました。<br>
+          <b>Strollon WebBrowser {version_name}</b> がインストール、または更新されました。<br>
           新機能と変更点をご案内します。<br><br>
           「次へ」をクリックしてください。
         </p>
@@ -768,9 +784,22 @@ def _build_welcome_html(version_name: str, install: bool, linux_package_kind=Non
           <p>Version {version_name} の変更内容です。</p>
         </div>
         <div class="release-scroll">
-          <h2>1.3.1.1 Stable</h2>
+          <h2>1.4.0.0 Stable</h2>
           <ul>
-            <li><span class="tag tag-fix">改善</span> CVE-2026-102322 の影響を排除した1.3.1.0のビルドです。</li>
+            <li><span class="tag tag-new">追加</span> 設定に「他のブラウザで開いた後にそのタブを閉じる」を追加</li>
+            <li><span class="tag tag-new">追加</span> 今回の起動だけChromiumへ引数を渡す引数 --chromium-args を追加</li>
+            <li><span class="tag tag-new">追加</span> 今回の起動だけChromiumに引数を渡した場合、その旨を表示する機能を追加</li>
+            <li><span class="tag tag-new">追加</span> ブラウザ情報にChromium関連のバージョン表示を追加</li>
+            <li><span class="tag tag-new">追加</span> LinuxのAppImage版に、必要なパッケージをインストールする install-deps.sh を追加</li>
+            <li><span class="tag tag-new">追加</span> Linux aarch64版を正式リリース</li>
+            <li><span class="tag tag-fix">改善</span> 1.3.1.0のCVE対応(ASI-0019)を統合</li>
+            <li><span class="tag tag-fix">改善</span> コマンドラインや設定で指定したChromiumの引数が反映されないことがある不具合(ASI-0020)を修正</li>
+            <li><span class="tag tag-fix">改善</span> 複数の実験的機能を有効にすると、一部しか反映されない不具合(ASI-0021)を修正</li>
+            <li><span class="tag tag-fix">改善</span> ハードウェアアクセラレーションの無効時に、ブラウザだけではなくQtまでソフトウェア描画になるよう変更</li>
+            <li><span class="tag tag-fix">改善</span> welcomeページの完了後、スタートページに設定した場所が開くように変更</li>
+            <li><span class="tag tag-fix">改善</span> Linuxのdeb版とrpm版で、通知に関連するライブラリを依存関係に追加</li>
+            <li><span class="tag tag-fix">改善</span> Windows インストーラ版のInno Setupを6.7.3から6.7.4へ更新</li>
+            <li><span class="tag tag-fix">改善</span> 一部のUserAgentプリセットを更新</li>
           </ul>
           <hr>
           <h2>1.3.1.0 Stable</h2>
@@ -844,7 +873,7 @@ def _build_welcome_html(version_name: str, install: bool, linux_package_kind=Non
           <tr><th>ライセンス</th><td>GNU LGPL v3</td></tr>
         </table>
         <p style="font-size:12px; color:#333; line-height:1.7; margin-top:12px;">
-          「完了」をクリックするとスタートページに遷移します。<br>
+          「完了」をクリックすると、設定したスタートページに遷移します。<br>
           このページは strollon://welcome からいつでも再表示できます。
         </p>
       </div>
@@ -901,7 +930,7 @@ def _build_welcome_html(version_name: str, install: bool, linux_package_kind=Non
   }}
 
   function goStart() {{
-    window.location.href = 'strollon://start';
+    window.location.href = {start_url_js};
   }}
 
   updateUI();
@@ -946,11 +975,9 @@ def _build_history_html(history_records: list) -> str:
         safe_url   = escape(url)
         safe_title = escape((title or url)[:120])
         safe_disp  = escape(url[:100] + ("…" if len(url) > 100 else ""))
-        # 危険スキーム（javascript: 等）は描画時点でクリック不能にする（favoritesと同様の防御）。
-        # URLは onclick="...('{url}')" のような文字列結合ではなく data-url 属性に
-        # 格納し、JS側は addEventListener + dataset 経由で参照する。
-        # （html.escape() は HTML属性としての脱出は防げても、その属性値がイベント
-        #   ハンドラとして「再度JSソースとして解釈される」際のクォート崩れは防げないため）
+        # 危険スキーム（javascript: 等）は描画時点でクリック不能にする。
+        # URLは onclick への文字列結合ではなく data-url 属性に入れ、JS側は dataset 経由で参照する
+        # （html.escape() ではイベントハンドラ内のクォート崩れ＝スクリプト注入を防げないため）。
         if _is_safe_bookmark_url(url):
             body_open = f'<div class="entry-body" data-url="{safe_url}">'
         else:
@@ -1056,8 +1083,7 @@ document.querySelectorAll('.action-btn[data-del-id]').forEach(function(el) {{
 
 
 # strollon:// ページ内でクリック可能なリンクとして許可するURLスキーム。
-# javascript: / data: / vbscript: 等は同一オリジン内でのスクリプト実行
-# （＝アクショントークンの窃取）につながるため、描画時に必ず再検証する。
+# javascript: / data: 等は同一オリジンでのスクリプト実行（トークン窃取）につながるため、描画時に再検証する。
 _SAFE_BOOKMARK_SCHEMES = {"http", "https", "ftp", "file", "mailto", "strollon"}
 
 
@@ -1088,10 +1114,8 @@ def _build_favorites_html(bookmark_records: list) -> str:
         for bm_id, title, url in items:
             safe_title = escape((title or url)[:120])
             safe_disp  = escape(url[:80] + ("…" if len(url) > 80 else ""))
-            # 危険スキーム（javascript: 等）は描画時点でクリック不能にする。
-            # URLは data-url 属性に格納し、JS側は addEventListener + dataset で参照する
-            # （onclick="...('{url}')" という文字列結合はhtml.escape()だけでは
-            #   イベントハンドラ内でのクォート崩れ＝スクリプト注入を防げないため使わない）。
+            # 危険スキームは描画時点でクリック不能にする。URLは data-url 属性に入れ、JS側は dataset で参照する
+            # （onclick への文字列結合は html.escape() だけではスクリプト注入を防げないため使わない）。
             if _is_safe_bookmark_url(url):
                 safe_url = escape(url)
                 body_open = f'<div class="entry-body" data-url="{safe_url}">'
@@ -1232,9 +1256,7 @@ def _build_downloads_html(download_manager) -> str:
                 f'<div class="progress-fill" id="pf{dl_id}" style="width:{pct}%"></div></div>'
                 f'<span class="status-in-progress" id="ps{dl_id}">{pct}%</span>'
             )
-            # URLは onclick="...('{url}')" という文字列結合ではなく data-cancel-url 属性に
-            # 格納する（html.escape()だけではイベントハンドラ内でのクォート崩れ＝
-            # スクリプト注入を防げないため）。
+            # URLは onclick への文字列結合ではなく data-cancel-url 属性に入れる（スクリプト注入防止）。
             action_btn = f'<button class="action-btn cancel-btn" data-cancel-url="{escape(url)}" title="中止">■ 中止</button>'
             url_to_id[url] = dl_id
         else:
@@ -1407,16 +1429,14 @@ def _import_bookmarks_html(bookmark_manager, html_data: str):
     for line in html_data.splitlines():
         h3 = re.search(r'<H3[^>]*>([^<]+)</H3>', line, re.IGNORECASE)
         if h3:
-            # HTMLエンティティ（&amp; 等）をデコードしてから保持する。
-            # 描画時は _build_favorites_html 側で改めて escape() されるため二重エスケープにならない。
+            # HTMLエンティティをデコードして保持する（描画時に _build_favorites_html 側で escape() されるため二重エスケープにならない）。
             current_folder = unescape(h3.group(1).strip())
             continue
         a = re.search(r'<A\s+[^>]*HREF="([^"]+)"[^>]*>([^<]*)</A>', line, re.IGNORECASE)
         if a:
             url   = unescape(a.group(1).strip())
             title = unescape(a.group(2).strip())
-            # javascript: / data: / vbscript: 等の危険スキームは大文字小文字・前後空白を
-            # 問わず確実に除外する（"JavaScript:" や先頭空白での回避を防ぐ）。
+            # javascript: / data: 等の危険スキームは、大文字小文字・前後空白を問わず除外する。
             if url and _is_safe_bookmark_url(url):
                 bookmark_manager.add_bookmark(title or url, url, current_folder)
 
@@ -1522,6 +1542,23 @@ _WIZARD_CSS = """
 """
 
 
+def webengine_version_info() -> list:
+    """QtWebEngine 関連のバージョンを (表示名, 値) で返す。"""
+    from PySide6 import QtWebEngineCore
+    result = []
+    for label, func_name in (
+        ("QtWebEngine", "qWebEngineVersion"),
+        ("Chromium", "qWebEngineChromiumVersion"),
+        ("Chromium セキュリティパッチ", "qWebEngineChromiumSecurityPatchVersion"),
+    ):
+        try:
+            value = getattr(QtWebEngineCore, func_name)()
+        except Exception:
+            value = "不明"   # 古い PySide6 には無い関数がある
+        result.append((label, value))
+    return result
+
+
 def _build_about_html(browser_version_name, install_mode, config_file, data_dir, arch, linux_package_kind=None) -> str:
     """strollon://about — welcomeウィザードシェル構造のブラウザ情報ページ。"""
     import sys
@@ -1538,22 +1575,10 @@ def _build_about_html(browser_version_name, install_mode, config_file, data_dir,
             '<tr><th>配布形式</th><td>' + escape(linux_package_kind) + '</td></tr>'
         )
 
-    # QtWebEngine バージョン取得
-    try:
-        from PySide6.QtWebEngineCore import qWebEngineVersion
-        webengine_ver = qWebEngineVersion()
-    except Exception:
-        webengine_ver = "不明"
-
-    # Chromium バージョン取得
-    try:
-        from PySide6.QtWebEngineCore import QWebEngineProfile
-        ua = QWebEngineProfile.defaultProfile().httpUserAgent()
-        import re as _re
-        m = _re.search(r'Chrome/([\d.]+)', ua)
-        chromium_ver = m.group(1) if m else "不明"
-    except Exception:
-        chromium_ver = "不明"
+    webengine_rows = "".join(
+        f"<tr><th>{escape(label)}</th><td>{escape(value)}</td></tr>"
+        for label, value in webengine_version_info()
+    )
 
     html = (
         "<!DOCTYPE html>\n"
@@ -1621,8 +1646,7 @@ def _build_about_html(browser_version_name, install_mode, config_file, data_dir,
           <tr><th>Python</th><td>""" + escape(sys.version.split()[0]) + """</td></tr>
           <tr><th>PySide6</th><td>""" + escape(pyside_version) + """</td></tr>
           <tr><th>Qt</th><td>""" + escape(qVersion()) + """</td></tr>
-          <tr><th>QtWebEngine</th><td>""" + escape(webengine_ver) + """</td></tr>
-          <tr><th>Chromium</th><td>""" + escape(chromium_ver) + """</td></tr>
+          """ + webengine_rows + """
         </table>
       </div>
 
@@ -1655,7 +1679,6 @@ def _build_settings_html(s, adblock_mgr, themes: list, ua_presets: list,
     def si(key, default=0):
         return s.value(key, default, type=int)
 
-    # adblock 状態
     rule_count   = adblock_mgr.rule_count()   if adblock_mgr else 0
     block_count  = adblock_mgr.block_count()  if adblock_mgr else 0
     allowlist    = adblock_mgr.get_allowlist()    if adblock_mgr else []
@@ -1669,10 +1692,7 @@ def _build_settings_html(s, adblock_mgr, themes: list, ua_presets: list,
     else:
         last_updated_str = "未取得"
 
-    # 1.3.0.0: 直近のフィルター更新結果（成功/失敗とその理由）を一度だけ取得する。
-    # 「フィルターを今すぐ更新」ボタン押下後や、初回起動時の自動更新の直後に
-    # このページが再読み込みされたときにだけ非nullになり、通常の閲覧時は
-    # null（何も表示しない）になる。
+    # 直近のフィルター更新結果を一度だけ取得する（更新直後の再読み込み時のみ非null。通常は null で何も表示しない）。
     update_result = adblock_mgr.pop_last_update_result() if adblock_mgr else None
 
     adblock_status_json = json.dumps({
@@ -1782,6 +1802,11 @@ def _build_settings_html(s, adblock_mgr, themes: list, ua_presets: list,
             終了時にセッションを保存</label>
         </div>
         <div class="group">
+          <div class="group-title">Send URLの動作</div>
+          <label class="check-row"><input type="checkbox" data-key="close_tab_after_external_open" {ck('close_tab_after_external_open',False)}>
+            他のブラウザで開いた後、そのタブを閉じる</label>
+        </div>
+        <div class="group">
           <div class="group-title">検索</div>
           <div class="row"><label>検索エンジン</label>
             <select data-key="search_engine" data-type="int">{engine_opts}</select></div>
@@ -1862,7 +1887,7 @@ def _build_settings_html(s, adblock_mgr, themes: list, ua_presets: list,
           <label class="check-row"><input type="checkbox" data-key="ask_download" {ck('ask_download',True)}>
             ダウンロード時に保存場所を確認</label>
           <label class="check-row"><input type="checkbox" data-key="open_pdf_in_viewer" {ck('open_pdf_in_viewer',True)}>
-            PDFファイルを内蔵ビューアで開く（オフの場合は通常のファイルとしてダウンロードされます）</label>
+            PDFファイルを内蔵ビューアで開く(オフの場合はダウンロードされます)</label>
         </div>
       </div>
 
@@ -1890,6 +1915,7 @@ def _build_settings_html(s, adblock_mgr, themes: list, ua_presets: list,
             画像を自動的に読み込む *</label>
           <label class="check-row"><input type="checkbox" data-key="enable_hardware_acceleration" {ck('enable_hardware_acceleration',True)}>
             ハードウェアアクセラレーションを有効にする *</label>
+          <div class="hint">Webページ表示領域が真っ黒になる場合、OFFにして再起動してください。</div>
           <div class="hint">* のついた項目の反映には、再起動が必要です</div>
         </div>
       </div>
@@ -2242,12 +2268,7 @@ def _build_start_html() -> str:
 
 
 class StrollonSchemeHandler(QWebEngineUrlSchemeHandler):
-    """
-    strollon:// 内部URLスキームのリクエストを処理するハンドラー。
-    対応URL:
-      strollon://welcome  — ようこそページ
-      strollon://start    — スタートページ
-    """
+    """strollon:// 内部URLスキームのリクエストを処理するハンドラー。"""
 
     def requestStarted(self, job: QWebEngineUrlRequestJob):
         from constants import (BROWSER_VERSION_NAME, BROWSER_TARGET_ARCHITECTURE,
@@ -2259,17 +2280,13 @@ class StrollonSchemeHandler(QWebEngineUrlSchemeHandler):
         path = url.path().lower()
 
         # ---- セキュリティ検証 ----
-        # 1. オリジン検証: strollon:// 内部ページへは、外部Webページからの
-        #    遷移（img/fetch/トップレベルナビゲーション問わず）を一切許可しない。
-        #    許可されるのは (a) ユーザー操作由来（アドレスバー直接入力・
-        #    ブックマーク・メニュー等で initiator が空になるケース）と
-        #    (b) strollon:// 自身からの遷移のみ。
+        # 1. オリジン検証: strollon:// 内部ページへは、外部Webページからの遷移を許可しない。
+        #    許可: (a) ユーザー操作由来（initiator が空）、(b) strollon:// 自身から。
         if not _verify_request_origin(job):
             _reject_job(job, "external page attempted strollon:// navigation", url)
             return
 
-        # 2. アクショントークン: 状態変更エンドポイントはオリジン検証に加えて
-        #    起動時生成のトークン一致も必須とする（二重防御）。
+        # 2. アクショントークン: 状態変更エンドポイントはトークン一致も必須（二重防御）。
         if (host, path) in _STROLLON_MUTATING_PATHS:
             if not _verify_action_token(url):
                 _reject_job(job, "invalid/missing action token", url)
@@ -2286,7 +2303,11 @@ class StrollonSchemeHandler(QWebEngineUrlSchemeHandler):
                 p = p.parent() if hasattr(p, 'parent') else None
 
             if host == "welcome":
-                html = _build_welcome_html(BROWSER_VERSION_NAME, INSTALL, LINUX_PACKAGE_KIND)
+                html = _build_welcome_html(
+                    BROWSER_VERSION_NAME, INSTALL, LINUX_PACKAGE_KIND,
+                    start_url=_resolve_start_target(
+                        settings.value("homepage", "strollon://start")),
+                )
 
             elif host == "start":
                 html = _build_start_html()
@@ -2454,6 +2475,7 @@ class StrollonSchemeHandler(QWebEngineUrlSchemeHandler):
                     defaults = {
                         "homepage": "strollon://start", "startup_action": 0,
                         "save_session": True, "search_engine": 2, "clear_on_exit": False,
+                        "close_tab_after_external_open": False,
                         "do_not_track": True, "ssl_warn_dialog": True,
                         "download_dir": str(_get_default_downloads_dir()),
                         "ask_download": True, "enable_javascript": True,
@@ -2534,9 +2556,7 @@ class StrollonSchemeHandler(QWebEngineUrlSchemeHandler):
 # =====================================================================
 
 class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
-    """
-    広告ブロック + DNT ヘッダー付加を行うリクエストインターセプター。
-    """
+    """広告ブロック + DNT ヘッダー付加を行うリクエストインターセプター。"""
 
     def __init__(self, adblock_manager=None, enabled: bool = False, parent=None):
         super().__init__(parent)
@@ -2550,14 +2570,11 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         self._adblock_manager = manager
 
     def interceptRequest(self, info):
-        # DNT ヘッダー付加
         info.setHttpHeader(b"DNT", b"1" if self._dnt_enabled else b"0")
 
-        # 広告ブロック
         if self._adblock_manager and self._adblock_manager.is_enabled():
             url        = info.requestUrl().toString()
-            # initiatorOrigin() は PySide6 に存在しない。
-            # firstPartyUrl() でリクエスト元ページの URL を取得する。
+            # initiatorOrigin() は PySide6 に存在しないため、firstPartyUrl() でリクエスト元ページのURLを取得する。
             source_url = info.firstPartyUrl().toString() or url
             rtype      = info.resourceType().value
             if self._adblock_manager.should_block(url, source_url, rtype):
@@ -2579,21 +2596,8 @@ class UrlLineEdit(QLineEdit):
         self._user_focused = False
 
     def focusOutEvent(self, event):
-        # =============================================================
-        # 1.1.0.0 バグ修正 (ASI-0002): 右クリックメニューでの選択解除対策
-        # =============================================================
-        # 右クリックでコンテキストメニュー（QMenu）を開くと、ポップアップに
-        # フォーカスを奪われたことを示す Qt.PopupFocusReason で
-        # focusOutEvent が発生する。これを他の「本当のフォーカスアウト」
-        # （タブ移動・他ウィジェットへのクリックなど）と区別せずに
-        # self.home(False) を実行していたため、メニューが表示される
-        # 直前に選択範囲とカーソル位置がリセットされてしまい、
-        # Cut/Copy/Delete が無効化され、Paste は選択範囲を置換できず、
-        # Select All も直後に打ち消される、という不具合が起きていた。
-        #
-        # ポップアップ由来のフォーカスアウトでは選択範囲・カーソル位置を
-        # 一切変更しないことで、右クリックメニューの操作を正しく機能させる。
-        # =============================================================
+        # ポップアップ（右クリックメニュー）由来のフォーカスアウトでは、選択範囲・カーソル位置を変更しない。
+        # 変更すると Cut/Copy/Delete が無効化され、Paste や Select All も正しく働かなくなる。
         if event.reason() == Qt.PopupFocusReason:
             super().focusOutEvent(event)
             return
@@ -2605,15 +2609,13 @@ class UrlLineEdit(QLineEdit):
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
-        # コンプリーターのポップアップ操作（候補クリックなど）では
-        # Qt.PopupFocusReason でフォーカスが戻ることがある。
-        # その場合は全選択を行わず、カーソル位置を保持する。
+        # コンプリーターのポップアップ操作（候補クリック等）でもフォーカスが戻ることがある。
+        # その場合は全選択せず、カーソル位置を保持する。
         if event.reason() in (Qt.PopupFocusReason, Qt.ActiveWindowFocusReason):
             return
         if not self._user_focused:
             self._user_focused = True
-            # フォーカス取得直後に selectAll() すると Linux では
-            # QCompleter 等の内部処理と競合するため、次のイベントループで実行する
+            # フォーカス直後の selectAll() は Linux で QCompleter の内部処理と競合するため、次のイベントループで実行する
             QTimer.singleShot(0, self._select_all_if_focused)
 
     def _select_all_if_focused(self):
@@ -2623,38 +2625,14 @@ class UrlLineEdit(QLineEdit):
 
 
 # =====================================================================
-# 1.0.1.0 バグ修正: strollon:// 内部ページのJavaScript依存対策
+# strollon:// 内部ページのJavaScript依存対策
 # =====================================================================
-# strollon://history, strollon://favorites, strollon://downloads,
-# strollon://settings 等の内部ページは、項目クリック・削除・検索絞り込み・
-# 設定保存に至るまで実装が全面的にJavaScriptに依存しており、
-# <noscript> やプレーンな <a href> によるフォールバックを持たない。
-#
-# ところが enable_javascript 設定は apply_settings() でプロファイル単位
-# (self.profile.settings() / self.incognito_profile.settings()) に
-# 適用されるため、ユーザーがJavaScriptを無効化すると、これら内部ページも
-# 巻き添えで一切操作できなくなってしまう。設定画面の保存処理自体もJS
-# 経由のため、アプリのUIからは元に戻す手段がなく config.ini の直接編集
-# でしか復旧できない、という詰みが発生していた。
-#
-# 対策として、QWebEnginePage は自分専用の QWebEngineSettings を持ち、
-# 個別の属性をプロファイル既定値に対して上書きできる(未設定の属性は
-# プロファイル側にフォールバックする)ことを利用する。表示中のURLの
-# スキームが strollon:// のときだけ、そのページに限って
-# JavascriptEnabled を強制的に有効化し、それ以外の通常のWebページでは
-# resetAttribute() でプロファイル既定値（=ユーザーの enable_javascript
-# 設定）に委ねる。
-#
-# strollon:// は自プロセスが生成する信頼済みコンテンツであり、既に
-# オリジン検証(_verify_request_origin)とアクショントークン(_t)で
-# 保護されているため、この内部ページに限ってJavaScriptを常時有効化
-# しても新たな攻撃面は生まれない。一方、通常のWebサイトについては
-# ユーザーの enable_javascript 設定がこれまで通りそのまま効く。
-#
-# 備考: strollon-pdf://（pdf.js ビューア）も実装上は同種の問題を
-# 抱えているが、1.0.1.0 では報告された不具合（設定/履歴/ダウンロード/
-# ブックマーク）の修正にとどめ、対象に含めない。
-# =====================================================================
+# strollon:// 内部ページは全面的にJavaScriptに依存し、フォールバックを持たない。
+# enable_javascript をOFFにすると設定画面も操作できなくなり、config.ini の直接編集でしか復旧できなくなる。
+# そのため、表示中のURLが strollon:// のときだけそのページの JavascriptEnabled を強制ON、
+# それ以外は resetAttribute() でプロファイル既定値（ユーザー設定）に委ねる。
+# strollon:// は自プロセスが生成する信頼済みコンテンツで、オリジン検証とトークンで保護済みのため新たな攻撃面にならない。
+# 注: strollon-pdf://（pdf.js ビューア）は対象外。
 _ALWAYS_JS_SCHEMES = {"strollon"}
 
 
@@ -2667,8 +2645,7 @@ class CustomWebEnginePage(QWebEnginePage):
 
     new_tab_requested = Signal(QUrl)
 
-    # 1.3.0.0: コスメティックフィルタ（要素非表示CSS）用に登録するスクリプト名。
-    # ナビゲーションのたびに find→remove→insert し直すための目印。
+    # コスメティックフィルタ用に登録するスクリプト名（ナビゲーションのたびに find→remove→insert し直す目印）。
     _COSMETIC_SCRIPT_NAME = "strollon-adblock-cosmetic"
 
     def __init__(self, profile, parent=None):
@@ -2676,43 +2653,16 @@ class CustomWebEnginePage(QWebEnginePage):
         self._profile = profile
         # カメラ・マイク・位置情報は常に拒否
         self.featurePermissionRequested.connect(self._deny_permission)
-        # SSL証明書エラー
         self.certificateError.connect(self._handle_certificate_error)
-        # 1.0.1.0: strollon:// 内部ページはJS無効設定の影響を受けないようにする
-        # None = 未確定（初回の_sync呼び出しで必ず一度は設定させるための番兵値）
+        # strollon:// 内部ページはJS無効設定の影響を受けないようにする。
+        # None = 未確定（初回の_syncで必ず一度は設定させる番兵値）。
         self._js_force_state = None
         self.urlChanged.connect(self._sync_javascript_for_url)
-        # 1.3.0.0: 広告ブロックのコスメティックフィルタ（要素非表示CSS）を
-        # ページ読み込み完了時に適用する（generic hide selectors のため、
-        # 実際に存在するclass/id名が必要なのでDOM構築後にしか判定できない）。
+        # 汎用コスメティックフィルタは、実在する class/id が必要なため DOM 構築後（loadFinished）に適用する。
         self.loadFinished.connect(self._apply_generic_cosmetic_filter)
 
     def _sync_javascript_for_url(self, url: QUrl):
-        """
-        表示中URLのスキームに応じて、このページ単位でJavascriptEnabled属性を
-        上書き/リセットする。
-
-          - strollon:// → 常に有効化する（プロファイル既定値を上書き）。
-            設定/履歴/ダウンロード/ブックマークの各内部ページはJS前提の
-            実装のため、ユーザーがJavaScriptを無効化していても機能し
-            続ける必要がある。
-          - それ以外（通常のWebページ）→ resetAttribute() でプロファイル
-            既定値（=ユーザーが選んだ enable_javascript 設定）にそのまま
-            従わせる。
-
-        タブ内で strollon:// ⇔ 通常のWebページを行き来するたびに
-        urlChanged 経由で呼ばれるため、都度正しい状態に切り替わる。
-
-        1.0.1.0 追記: strollon://settings はセクション切り替えのたびに
-        history.replaceState() で「同一ドキュメント内でURLだけ書き換える」
-        遷移を行っており、これも urlChanged を発火させる。パス（セクション）
-        が変わるだけでスキームは strollon のまま変化しない場合にまで
-        setAttribute() を呼び直すのは不要な上、settings/save-single の
-        送信に使っている change イベントリスナー登録（wireAll()）の直前で
-        毎回 WebPreferences の再送を挟むことになり、設定保存が反映されない
-        不具合の原因になっていた。実際に「強制すべきか否か」の状態が
-        変わった場合にのみ setAttribute/resetAttribute を呼ぶよう変更する。
-        """
+        """表示中URLのスキームに応じて、このページ単位でJavascriptEnabled属性を上書き/リセットする。"""
         should_force = url.scheme().lower() in _ALWAYS_JS_SCHEMES
         if should_force == self._js_force_state:
             return  # 状態に変化がなければ何もしない（同一スキーム内の遷移など）
@@ -2743,9 +2693,7 @@ class CustomWebEnginePage(QWebEnginePage):
         url_str = error.url().toString()
         log(f"[WARN] SSL certificate error: {url_str}")
 
-        # url_str は訪問先（=攻撃者が自由に用意できる）の値。QMessageBoxはリッチテキストを
-        # 自動判定して描画するため、エスケープせずに埋め込むと警告文の見た目を
-        # 偽装される恐れがある。
+        # url_str は攻撃者が用意できる値。QMessageBox はリッチテキストを自動判定するため、エスケープしないと警告文を偽装される。
         from html import escape as _escape
         msg = _MB()
         msg.setWindowTitle("セキュリティ警告")
@@ -2769,23 +2717,7 @@ class CustomWebEnginePage(QWebEnginePage):
             log(f"[INFO] SSL certificate error rejected by user: {url_str}")
 
     def _find_browser(self):
-        """
-        VerticalTabBrowser への参照を返す。
-
-        1.3.0.0 バグ修正: 以前は self.parent() を辿るだけの実装だったが、
-        バックグラウンドタブ（activate=False で作成されたタブ。中クリック/
-        Ctrl+クリックで開いたタブ、セッション復元時の非アクティブタブなど）
-        の web_view は、実際にアクティブになるまで web_layout に追加されず
-        親を持たない。そのため、それらのタブでは以下が機能していなかった:
-          - 広告ブロックのコスメティックフィルタ（要素非表示CSS）が
-            一切適用されない
-          - createWindow() 内の self._find_browser() も失敗し、バック
-            グラウンドタブ上のスクリプトが window.open() 等で新規タブを
-            要求しても Strollon のタブとして開かれない
-        add_new_tab() でページ生成直後に設定する直接参照（_browser_ref）を
-        優先して使い、それが無い場合のみ従来通り親ウィジェットを辿る
-        （後方互換のフォールバック）。
-        """
+        """VerticalTabBrowser への参照を返す。"""
         direct = getattr(self, "_browser_ref", None)
         if direct is not None:
             return direct
@@ -2795,19 +2727,7 @@ class CustomWebEnginePage(QWebEnginePage):
         return w
 
     def createWindow(self, window_type):
-        """
-        target="_blank" / window.open() / 右クリック「新しいタブで開く」/
-        ポップアップウィンドウなどで新タブ・新ウィンドウが要求されたとき。
-
-        重要: このページ自身が使っているプロファイル(self._profile)が
-        incognito_profile かどうかで判定する。window_type（タブ/ウィンドウ/
-        ポップアップの別）に関わらず、シークレットモードのページから
-        呼ばれた場合は必ずシークレットタブとして開く。
-        以前はここが incognito=False 固定になっており、シークレットモードの
-        タブ・ウィンドウ・ポップアップから開いた新規タブが通常モードの
-        プロファイル（履歴・Cookie等が永続化される）に紛れ込むという
-        重大な情報漏洩バグがあった。
-        """
+        """target="_blank" / window.open() / 右クリック「新しいタブで開く」/ポップアップウィンドウなどで新タブ・新ウィンドウが要求されたとき。"""
         log(f"[INFO] TabControl: createWindow requested (type={window_type})")
         browser = self._find_browser()
         if browser:
@@ -2820,11 +2740,7 @@ class CustomWebEnginePage(QWebEnginePage):
         return super().createWindow(window_type)
 
     def acceptNavigationRequest(self, url, nav_type, is_main_frame):
-        """
-        Ctrl+クリック / 中クリックによるリンクを新タブで開く。
-        NavigationTypeLinkClicked かつ修飾キーが押されているときに
-        シグナル経由で新タブを開き、このページへの遷移はキャンセルする。
-        """
+        """Ctrl+クリック / 中クリックによるリンクを新タブで開く。"""
         from PySide6.QtWebEngineCore import QWebEnginePage as _Page
         from PySide6.QtWidgets import QApplication as _App
         from PySide6.QtCore import Qt as _Qt
@@ -2843,56 +2759,32 @@ class CustomWebEnginePage(QWebEnginePage):
         ):
             browser = self._find_browser()
             if browser:
-                # ここも createWindow と同様、呼び出し元ページのプロファイルから
-                # incognitoを正しく引き継ぐ（以前は常に通常モードになっていた）。
+                # createWindow と同様、呼び出し元ページのプロファイルから incognito を引き継ぐ。
                 is_incognito = self._profile is browser.incognito_profile
                 browser.add_new_tab(url=url.toString(), activate=True, incognito=is_incognito)
             return False  # このページへの遷移をキャンセル
 
-        # 1.3.0.0: 広告ブロックのコスメティックフィルタ（要素非表示CSS）を、
-        # 実際にページの読み込みが始まる前に用意しておく。メインフレームの
-        # 遷移でのみ行う（広告そのものを含むiframe内部のコンテンツに対して
-        # 親ページ用のセレクタを適用しても意味がないため）。
+        # コスメティックフィルタはページ読み込み開始前に用意する。
+        # メインフレームの遷移でのみ行う（iframe内に親ページ用セレクタを適用しても意味がないため）。
         if is_main_frame:
             self._prepare_cosmetic_filter_script(url)
 
         return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
     # -----------------------------------------------------------------
-    # 1.3.0.0: 広告ブロック — コスメティックフィルタ（要素非表示CSS）
+    # 広告ブロック — コスメティックフィルタ（要素非表示CSS）
     # -----------------------------------------------------------------
-    #
-    # これまで Strollon は adblock エンジンの check_network_urls() による
-    # ネットワークレベルのブロックのみを行っており、EasyList/EasyPrivacy に
-    # 大量に含まれる要素非表示ルール（例: example.com##.ad-banner）を
-    # 一切適用していなかった。この結果、
-    #   - 広告用iframe/スクリプトの「空になった枠」がページ上に残ってしまう
-    #   - サイト側のアンチアドブロック検知（非表示になっているはずの要素の
-    #     有無をチェックする手法）に引っかかり、「広告ブロックを無効に
-    #     してください」という警告が出てしまう
-    # という問題があった。uBlock Origin（Lite含む）はコスメティックフィルタと
-    # 汎用非表示（generic hiding）の両方を実装しているため、この差が出ていた。
-    #
-    # ここでは2段階に分けて適用する:
-    #   1) _prepare_cosmetic_filter_script(): URLだけで判定できるセレクタ
-    #      （ドメイン指定のあるルール・属性セレクタ等）を、ページの読み込みが
-    #      始まる最初期（DocumentCreation）に適用するスクリプトとして事前登録
-    #      する。これにより「広告が一瞬見えてから消える」を防ぐ。
-    #   2) _apply_generic_cosmetic_filter(): ドメイン非依存の汎用クラス/ID
-    #      ルール（例: ##.ad, ##.sponsored）は、そのクラス/IDが実際に
-    #      ページ内に存在するかどうかで判定する必要があるため、DOM構築後
-    #      （loadFinished）にページ内のclass/id一覧を集めてから判定・適用する。
+    # ネットワークブロックだけでは広告枠の残骸やアンチアドブロック検知が残るため、要素非表示ルールも適用する。
+    # 2段階で適用する:
+    #   1) _prepare_cosmetic_filter_script(): URLだけで決まるセレクタを、ページ読み込み最初期（DocumentCreation）に
+    #      事前登録する（広告が一瞬見えるのを防ぐ）。
+    #   2) _apply_generic_cosmetic_filter(): 汎用クラス/IDルールはページ内に実在する class/id での判定が必要なため、
+    #      DOM構築後（loadFinished）に適用する。
 
     def _prepare_cosmetic_filter_script(self, url: QUrl):
-        """次のメインフレーム遷移に向けて、コスメティックCSSをDocumentCreation
-        タイミングで注入するQWebEngineScriptを登録し直す。"""
+        """次のメインフレーム遷移に向けて、コスメティックCSSをDocumentCreationタイミングで注入するQWebEngineScriptを登録し直す。"""
         scripts = self.scripts()
-        # 1.3.0.0 バグ修正: QWebEngineScriptCollection.find() は
-        # （findScript()ではなく）同名スクリプトの「リスト」を返す仕様
-        # （PySide2時代のfindScript()とは異なる）。QWebEngineScript単体が
-        # 返る前提で .name() を呼んでいたため、実機（Windows）では
-        # 「'list' object has no attribute 'name'」で毎回の画面遷移が
-        # クラッシュしていた。
+        # QWebEngineScriptCollection.find() は同名スクリプトの「リスト」を返す（単体ではない）。
         for existing in scripts.find(self._COSMETIC_SCRIPT_NAME):
             scripts.remove(existing)
 
@@ -2913,13 +2805,7 @@ class CustomWebEnginePage(QWebEnginePage):
             return
 
         import json
-        # 1.3.0.0 バグ修正: QtWebEngineの DocumentCreation
-        # インジェクションポイントは、Chrome拡張機能の document_start とは
-        # 異なり document.documentElement（<html>要素）がまだ存在しない
-        # タイミングで実行される。document.documentElement.appendChild を
-        # 直接呼ぶと毎回 TypeError（null参照）になり、try/catchで握り
-        # つぶされて「エラーは出ないがCSSも一切適用されない」状態に
-        # なっていた（動作検証で確認済み）。
+        # DocumentCreation の時点では document.documentElement がまだ存在しない。
         # <html>要素が現れるのを MutationObserver で待ってから注入する。
         js = (
             "(function(){"
@@ -2950,8 +2836,7 @@ class CustomWebEnginePage(QWebEnginePage):
 
     @staticmethod
     def _build_cosmetic_css(hide_selectors, style_selectors) -> str:
-        """hide_selectors（非表示セレクタ集合）とstyle_selectors（個別CSSの
-        マップ）から、まとめて適用するCSSテキストを組み立てる。"""
+        """hide_selectors（非表示セレクタ集合）とstyle_selectors（個別CSSのマップ）から、まとめて適用するCSSテキストを組み立てる。"""
         parts = []
         if hide_selectors:
             parts.append(", ".join(hide_selectors) + " { display: none !important; }")
@@ -2961,11 +2846,7 @@ class CustomWebEnginePage(QWebEnginePage):
         return "\n".join(parts)
 
     def _apply_generic_cosmetic_filter(self, ok: bool):
-        """
-        loadFinished後、ページ内に実在するclass/id名を集めて、汎用（ドメイン
-        非依存）の非表示セレクタを判定・適用する（generic hiding）。
-        strollon:// 等の内部ページや、広告ブロック無効時は何もしない。
-        """
+        """loadFinished後、ページ内に実在するclass/id名を集めて、汎用（ドメイン非依存）の非表示セレクタを判定・適用する（generic hiding）。"""
         if not ok:
             return
         url = self.url()
@@ -2979,8 +2860,7 @@ class CustomWebEnginePage(QWebEnginePage):
 
         resources = adblock_mgr.get_cosmetic_resources(url_str)
         if resources is None or resources.generichide:
-            # generichide が真のルールが適用されている場合、そのサイトでは
-            # 汎用非表示を行わない（EasyList側の明示的な指定を尊重する）。
+            # generichide が真のルールが適用されているサイトでは、汎用非表示を行わない（EasyList側の指定を尊重する）。
             return
         exceptions = resources.exceptions
 
@@ -3011,13 +2891,8 @@ class CustomWebEnginePage(QWebEnginePage):
 
         def _on_tokens(result):
             try:
-                # 1.3.0.0 バグ修正: QWebEnginePage.runJavaScript() の
-                # コールバックは、配列やオブジェクトをそのまま返すと
-                # （このPySide6/QtWebEngineの実装では）常に空文字列に
-                # なってしまい、Python側のQVariant変換が信用できない。
-                # 数値・文字列は正しく変換されるため、JS側で
-                # JSON.stringify() して文字列として受け取り、Python側で
-                # json.loads() する。
+                # runJavaScript() のコールバックは配列/オブジェクトを返すと空文字列になるため、
+                # JS側で JSON.stringify() して文字列で受け取り、Python側で json.loads() する。
                 if not result or not isinstance(result, str):
                     return
                 import json
@@ -3029,12 +2904,8 @@ class CustomWebEnginePage(QWebEnginePage):
                 selectors = adblock_mgr.get_generic_hide_selectors(classes, ids, exceptions)
                 if not selectors:
                     return
-                # 1.3.0.0 バグ修正: ここに来るまでの間（runJavaScript の往復）に
-                # ユーザーが別のページへ遷移している可能性がある。selectors は
-                # 遷移前のページのclass/id・exceptionsから計算したものなので、
-                # 別ページに注入すると無関係な要素を誤って隠してしまう
-                # （特に "ad" 等の一般的なクラス名は複数サイトで衝突しやすい）。
-                # 注入直前に現在のURLが計算時と同じか確認し、違えば何もしない。
+                # 往復の間にユーザーが別ページへ遷移している可能性がある。
+                # 注入直前に現在のURLが計算時と同じか確認し、違えば何もしない（無関係な要素を隠さないため）。
                 if self.url().toString() != url_str:
                     return
                 css_text = ", ".join(selectors) + " { display: none !important; }"
@@ -3069,7 +2940,6 @@ class TabItemWidget(QWidget):
         self.init_ui(title)
     
     def init_ui(self, title):
-        # ウィジェット自体の背景を透明に
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("background: transparent;")
         
@@ -3077,18 +2947,14 @@ class TabItemWidget(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
         
-        # シークレットアイコン（シークレットタブのみ）
         if self._incognito:
             self.incognito_icon = QLabel()
             self.incognito_icon.setPixmap(qta.icon('fa5s.user-secret', color=STYLES['icon_color_incognito']).pixmap(14, 14))
             self.incognito_icon.setStyleSheet("background: transparent; padding: 0px;")
             layout.addWidget(self.incognito_icon)
         
-        # ミュート / 音声再生中アイコン（1.3.0.0: 同一のQLabelを共有し、
-        # 状態に応じてピクスマップを差し替える。どちらも qtawesome の
-        # ベクターアイコンを使うことで、Unicode絵文字のようにOS・フォント
-        # 依存でレンダリングが崩れる（Windowsで色無しになる／文字化けする等）
-        # ことなく、ミュート表示と音声再生中表示の見た目を完全に統一する）。
+        # ミュート / 音声再生中アイコン: 同一の QLabel を共有し、状態に応じてピクスマップを差し替える。
+        # qtawesome のベクターアイコンを使い、絵文字のような OS・フォント依存の表示崩れを避ける。
         self._muted_pixmap = qta.icon('fa5s.volume-mute', color=STYLES['icon_color_default']).pixmap(12, 12)
         self._audio_playing_pixmap = qta.icon('fa5s.volume-up', color=STYLES['icon_color_default']).pixmap(12, 12)
         self._is_muted = False
@@ -3098,9 +2964,7 @@ class TabItemWidget(QWidget):
         self.status_icon.setVisible(False)
         layout.addWidget(self.status_icon)
         
-        # タイトルラベル
-        # ページの<title>はWeb側が自由に設定できる値なので、Qtの自動リッチテキスト
-        # 判定（Qt::AutoText）に任せず常にプレーンテキストとして表示する。
+        # タイトルラベル: ページの<title>はWeb側が自由に設定できるため、常にプレーンテキストとして表示する。
         self.title_label = QLabel(title)
         self.title_label.setTextFormat(Qt.PlainText)
         if self._incognito:
@@ -3110,7 +2974,6 @@ class TabItemWidget(QWidget):
         self.title_label.setWordWrap(False)
         layout.addWidget(self.title_label, 1)
         
-        # 閉じるボタン
         self.close_button = QPushButton()
         self.close_button.setIcon(qta.icon('fa5s.times', color=STYLES['icon_color_default']))
         self.close_button.setStyleSheet(STYLES['tab_item_close_button'])
@@ -3123,9 +2986,7 @@ class TabItemWidget(QWidget):
         self.title_label.setText(title)
     
     def _refresh_status_icon(self):
-        """ミュート・音声再生中の状態から status_icon の表示を更新する。
-        両方の状態が同時に真になることは呼び出し側の設計上ないが、念のため
-        ミュートを優先する（音を止めている、という事実の方が重要なため）。"""
+        """ミュート・音声再生中の状態から status_icon の表示を更新する。"""
         if self._is_muted:
             self.status_icon.setPixmap(self._muted_pixmap)
             self.status_icon.setVisible(True)
@@ -3154,27 +3015,16 @@ class TabItem(QListWidgetItem):
         self.web_view = web_view
         self.url = web_view.url()
         self.is_muted = False
-        self.is_playing_audio = False  # 1.3.0.0: 音声再生中インジケータ用
+        self.is_playing_audio = False  # 音声再生中インジケータ用
         self.incognito = incognito  # シークレットタブフラグ
         self.widget = TabItemWidget(title, incognito=incognito)
-        # サイズヒントを大きめに設定
         self.setSizeHint(self.widget.sizeHint())
         # フラグ設定（選択可能、有効）
         self.setFlags(self.flags() | Qt.ItemIsSelectable | Qt.ItemIsEnabled)
 
 
 def _format_update_message_html(text: str) -> str:
-    """
-    更新チェックサーバーから受け取ったメッセージをQMessageBoxのリッチテキスト
-    表示用に整形する。
-
-    ・メッセージ本体はHTMLエスケープし、サーバー応答内容によるHTMLインジェクション
-      （警告文の見た目の偽装等）を防ぐ。
-    ・ただし従来、メッセージ中の実際の改行文字や "<br>" は改行として表示される
-      想定だったため、エスケープ後にそれらだけを実際の <br> へ復元する
-      （素朴に f"...{message}..." とHTMLへ埋め込むだけでは改行が one line に潰れてしまい、
-      逆に何もエスケープしないと任意のHTMLが混入できてしまうため、両立させる）。
-    """
+    """更新チェックサーバーから受け取ったメッセージをQMessageBoxのリッチテキスト表示用に整形する。"""
     from html import escape as _escape
     text = text or ""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -3201,7 +3051,7 @@ class VerticalTabBrowser(QMainWindow):
         self.tabs = []
         self._closed_tab_stack = []  # 閉じたタブのURLスタック（複数対応）
         self._zoom_levels = {}  # タブごとのズーム倍率 {web_view: float}
-        # 1.0.2.0: closeEvent()の多重実行（再入）を防ぐためのフラグ。
+        # closeEvent()の多重実行（再入）を防ぐためのフラグ。
         self._is_closing = False
 
         # シグナルをスロットに接続（必ずメインスレッドで実行される）
@@ -3213,26 +3063,11 @@ class VerticalTabBrowser(QMainWindow):
         self.profile.setCachePath(str(CACHE_DIR / "profile"))
         self.profile.setPersistentCookiesPolicy(QWebEngineProfile.AllowPersistentCookies)
 
-        # シークレット用プロファイル（1.1.0.0: 真のオフレコ＝メモリ完結プロファイル）
-        # -----------------------------------------------------------------
-        # 以前は QWebEngineProfile("StrollonIncognito") という「名前付き」
-        # プロファイルに setCachePath / setPersistentStoragePath でディスク上の
-        # パスを明示的に与えていた。この構成は Cookie にこそ
-        # NoPersistentCookies を設定していたものの、LocalStorage・
-        # IndexedDB・Service Worker・HTTPキャッシュ等はセッション中
-        # ディスクに書き込まれてしまい、閉じる際／起動時の２重クリーンアップ
-        # 頼みで「消し忘れ」の可能性が残る設計だった（アプリが異常終了した
-        # 場合、次回起動でのクリーンアップまでの間はディスク上に残る）。
-        #
-        # QWebEngineProfile は「名前を指定せずに生成する」と、QtWebEngine
-        # （Chromium）側の仕様として自動的にオフレコプロファイル
-        # （isOffTheRecord() == True）になり、Cookie/LocalStorage/
-        # IndexedDB/HTTPキャッシュ等が最初から一切ディスクに書かれず
-        # メモリ上だけで完結する。setCachePath() / setPersistentStoragePath()
-        # は元々不要（呼んでも無視される）なので削除した。
+        # シークレット用プロファイル: 名前を指定せずに QWebEngineProfile() を生成するとオフレコ（isOffTheRecord() == True）になり、
+        # Cookie/LocalStorage/IndexedDB/HTTPキャッシュ等が一切ディスクに書かれずメモリ上で完結する
+        # （setCachePath() / setPersistentStoragePath() は不要）。
         self.incognito_profile = QWebEngineProfile()
-        # Cookie不使用の意図を明示するため、冗長でも明示的に設定しておく
-        # （オフレコプロファイルでは既定でも永続化されない）。
+        # Cookie不使用の意図を明示するため、冗長でも明示的に設定する（オフレコでは既定でも永続化されない）。
         self.incognito_profile.setPersistentCookiesPolicy(QWebEngineProfile.NoPersistentCookies)
 
         # strollon:// スキームハンドラーを両プロファイルに登録
@@ -3241,24 +3076,19 @@ class VerticalTabBrowser(QMainWindow):
         self.profile.installUrlSchemeHandler(b"strollon", self._strollon_handler)
         self.incognito_profile.installUrlSchemeHandler(b"strollon", self._strollon_handler_incognito)
 
-        # strollon-pdf:// スキームハンドラー（pdf.js）を両プロファイルに登録
-        # キャッシュ先はプロファイルごとに分離する
-        # （シークレットタブのPDFキャッシュは INCOGNITO_CACHE_PATH 配下に置かれ、
-        # 　closeEvent でシークレットデータ一式と共に確実に削除される）
+        # strollon-pdf:// スキームハンドラー（pdf.js）を両プロファイルに登録する。
+        # キャッシュ先はプロファイルごとに分離し、シークレット分は INCOGNITO_CACHE_PATH 配下に置いて closeEvent で削除する。
         self._pdf_handler = PdfSchemeHandler(PDFJS_DIR, pdf_cache_dir(CACHE_DIR), self)
         self._pdf_handler_incognito = PdfSchemeHandler(PDFJS_DIR, pdf_cache_dir(INCOGNITO_CACHE_PATH), self)
         self.profile.installUrlSchemeHandler(PDF_SCHEME, self._pdf_handler)
         self.incognito_profile.installUrlSchemeHandler(PDF_SCHEME, self._pdf_handler_incognito)
 
         # PDFビューア関連の状態
-        # sha-256(元URL) → 元のPDF URL の逆引き辞書。
-        # QUrl.toString()の文字列化の揺らぎに依存しないようダイジェストをキーにする。
+        # sha-256(元URL) → 元のPDF URL の逆引き辞書（QUrl.toString() の揺らぎに依存しないよう、ダイジェストをキーにする）。
         self._pdf_digest_to_original: dict[str, str] = {}
-        # 「リンクを保存」等、明示的なダウンロード操作が行われたページを
-        # 一時的に記録する（このページからの次のダウンロードはPDFビューアに
-        # 差し替えず、そのまま通常のダウンロードとして扱う）。
-        # ページオブジェクトの id() はGC後に再利用されるため、ページに
-        # 直接属性を付与する方式を使い、id()依存を排除する。
+        # 「リンクを保存」等の明示的なダウンロード操作が行われたページを一時的に記録する
+        # （そのページからの次のダウンロードはPDFビューアに差し替えず、通常のダウンロードにする）。
+        # id() はGC後に再利用されるため、ページに直接属性を付与する方式にしている。
         self._explicit_save_pending: set = set()  # page._strollon_save_token の集合
 
         self.history_manager = HistoryManager()
@@ -3299,20 +3129,15 @@ class VerticalTabBrowser(QMainWindow):
                                  self.settings.value("enable_javascript", True, type=bool))
         web_settings.setAttribute(QWebEngineSettings.AutoLoadImages,
                                  self.settings.value("auto_load_images", True, type=bool))
-        # WebEngine標準のPDFビューアは無効化する。
-        # これによりPDFへのナビゲーションは downloadRequested として検出されるようになり、
-        # on_download_requested 側でキャッシュ経由の内蔵PDFビューア(pdf.js)に振り分けられる。
+        # WebEngine標準のPDFビューアは無効化する。PDFへのナビゲーションは downloadRequested として検出され、
+        # on_download_requested が内蔵PDFビューア(pdf.js)に振り分ける。
         web_settings.setAttribute(QWebEngineSettings.PdfViewerEnabled, False)
         
-        # ハードウェアアクセラレーション設定
         if not self.settings.value("enable_hardware_acceleration", True, type=bool):
             web_settings.setAttribute(QWebEngineSettings.Accelerated2dCanvasEnabled, False)
             web_settings.setAttribute(QWebEngineSettings.WebGLEnabled, False)
         
-        # シークレットプロファイルにも同設定を適用
-        # （以前は allow_fullscreen / auto_load_images が固定 True で、
-        #   enable_hardware_acceleration も未適用のままだったため、通常タブと
-        #   シークレットタブで挙動が食い違っていた）
+        # シークレットプロファイルにも同設定を適用する（通常タブとの挙動の食い違いを防ぐ）。
         incognito_settings = self.incognito_profile.settings()
         incognito_settings.setAttribute(QWebEngineSettings.FullScreenSupportEnabled,
                                        self.settings.value("allow_fullscreen", True, type=bool))
@@ -3325,7 +3150,6 @@ class VerticalTabBrowser(QMainWindow):
             incognito_settings.setAttribute(QWebEngineSettings.Accelerated2dCanvasEnabled, False)
             incognito_settings.setAttribute(QWebEngineSettings.WebGLEnabled, False)
         
-        # UserAgent設定
         ua_preset = self.settings.value("ua_preset", 0, type=int)
         if ua_preset > 0:
             if ua_preset == 5:
@@ -3336,21 +3160,14 @@ class VerticalTabBrowser(QMainWindow):
                 self.profile.setHttpUserAgent(ua)
                 log(f"[INFO] UserAgent set to preset {ua_preset}")
         
-        # Do Not Track ヘッダー設定
         self.do_not_track = self.settings.value("do_not_track", True, type=bool)
         self._dnt_interceptor.set_dnt_enabled(self.do_not_track)
         self._dnt_interceptor_incognito.set_dnt_enabled(self.do_not_track)
         log(f"[INFO] DNT header set to: {'1' if self.do_not_track else '0'}")
 
-        # 縦タブ幅固定モード。
-        # __init__ では apply_settings() が init_ui() より先に呼ばれるため、
-        # その最初の呼び出し時点ではまだ self.main_splitter が存在しない
-        # （初期値は init_ui() 側で直接設定済み）。ここでは設定変更時の
-        # 再適用としてのみ機能させるため、存在する場合だけ反映する。
-        # OFF→ON に切り替わった瞬間の幅を「維持すべき幅」として保存する
-        # （1.3.1.1: これが保存されていなかったのが2つ目の不具合）。
-        # 既にON中の再適用（他の設定変更に伴うapply_settings()の再実行等）
-        # では幅を変えない。
+        # 縦タブ幅固定モード。apply_settings() は init_ui() より先に呼ばれ main_splitter が未作成のため、
+        # 存在する場合だけ反映する（初期値は init_ui() 側で設定済み）。
+        # OFF→ON に切り替わった瞬間の幅を「維持すべき幅」として保存する。ON中の再適用では幅を変えない。
         if hasattr(self, "main_splitter"):
             fixed = self.settings.value("fixed_tab_width", False, type=bool)
             was_fixed = getattr(self, "_fixed_tab_width_enabled", False)
@@ -3361,9 +3178,7 @@ class VerticalTabBrowser(QMainWindow):
             elif not fixed and was_fixed:
                 self._apply_fixed_tab_width(False)
 
-        # 1.3.0.0: ウィンドウタイトルをページタイトルのみにするモード。
-        # update_window_title() から毎回設定を読み直す代わりにここでキャッシュし、
-        # 他の設定（do_not_track等）と同じ扱いにする。
+        # ウィンドウタイトルをページタイトルのみにするモード（update_window_title() から毎回読み直さないよう、ここでキャッシュする）。
         self.title_page_only = self.settings.value("window_title_page_only", False, type=bool)
         # 現在アクティブなタブがあれば、タイトル表示にこの設定変更を即座に反映する
         if hasattr(self, "tab_list"):
@@ -3371,15 +3186,13 @@ class VerticalTabBrowser(QMainWindow):
             if isinstance(current_item, TabItem) and current_item.web_view is not None:
                 self.update_window_title(current_item.web_view.title())
 
-        # 広告ブロック設定をインターセプターに反映
         if hasattr(self, 'adblock_manager'):
             self._dnt_interceptor.set_adblock_manager(self.adblock_manager)
             self._dnt_interceptor_incognito.set_adblock_manager(self.adblock_manager)
             log(f"[INFO] AdBlock: enabled={self.adblock_manager.is_enabled()}, rules={self.adblock_manager.rule_count()}")
 
 
-        # downloadRequested の重複接続を防ぐために一度切断してから接続
-        # 初回起動時は未接続のため RuntimeWarning が出るが無害なので抑制する
+        # downloadRequested の重複接続を防ぐため一度切断してから接続する（初回は未接続で RuntimeWarning が出るが無害なので抑制）。
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
@@ -3405,7 +3218,6 @@ class VerticalTabBrowser(QMainWindow):
             self._handle_pdf_download(download)
             return
 
-        # 設定からダウンロード先を取得
         from constants import _get_default_downloads_dir
         _dl_val = self.settings.value("download_dir", "")
         download_dir = Path(_dl_val) if _dl_val else _get_default_downloads_dir()
@@ -3434,12 +3246,7 @@ class VerticalTabBrowser(QMainWindow):
                     f"{download.downloadFileName()} のダウンロードを開始しました。")
         else:
             download.setDownloadDirectory(str(download_dir))
-            # 「確認する」分岐(Path(filepath).name)と同様に、サーバーが提案した
-            # ファイル名（Content-Disposition由来）から確実にベース名のみを
-            # 取り出す。悪意あるサーバーが "../../.." 等を含むファイル名を
-            # 提案してきた場合の対策（QtWebEngine側で既に基本的なサニタイズは
-            # 行われるはずだが、こちらの分岐だけ明示的な対策が抜けていたため
-            # 多層防御として追加する）。
+            # サーバーが提案したファイル名（Content-Disposition由来）からベース名のみを取り出す（"../../.." 等への多層防御）。
             safe_name = Path(filename).name.strip() if filename else ""
             if not safe_name or safe_name in (".", ".."):
                 safe_name = "download"
@@ -3491,8 +3298,7 @@ class VerticalTabBrowser(QMainWindow):
 
         url = download.url()
         scheme = url.scheme().lower()
-        # JS が生成した blob: / data: URL（pdf.js自身の「ダウンロード」ボタン等）は
-        # 通常のファイル保存として扱う（ここで横取りすると無限ループになる）
+        # JS生成の blob: / data: URL（pdf.js自身のダウンロードボタン等）は通常のファイル保存として扱う（横取りすると無限ループになる）。
         if scheme in ("blob", "data"):
             return False
         # 既に内蔵ビューアが配信したPDF実体そのものは対象外
@@ -3536,9 +3342,9 @@ class VerticalTabBrowser(QMainWindow):
         if web_view is not None and current_item and getattr(current_item, "web_view", None) == web_view:
             self._start_progress_bar()
 
-        # 既にキャッシュ済みならネットワークアクセスせずそのまま開く
-        # exists() と stat() の間にファイルが消える可能性（TOCTOU）があるため
-        # stat() を直接 try/except で囲み、消えていたら通常のダウンロードへ fallback する
+        # 既にキャッシュ済みならネットワークアクセスせず開く。
+        # exists() と stat() の間にファイルが消える可能性（TOCTOU）があるため、stat() を try/except で囲み、
+        # 消えていたら通常のダウンロードへ fallback する。
         _use_cache = False
         try:
             if cache_path.stat().st_size > 0:
@@ -3558,8 +3364,7 @@ class VerticalTabBrowser(QMainWindow):
         def _on_state(state, _dl=download, _url=original_url, _path=cache_path, _page=page):
             state_val = state.value if hasattr(state, 'value') else int(state)
             if state_val == 2:  # Completed
-                # web_view.setUrl() が直後に呼ばれ、通常のページ読み込みとして
-                # on_load_started/on_load_finished が進捗バーの後処理を行う
+                # web_view.setUrl() が直後に呼ばれ、on_load_started/on_load_finished が進捗バーの後処理を行う
                 self._open_pdf_viewer(_page, _url, _path)
             elif state_val == 4:  # Interrupted
                 self._stop_progress_bar()
@@ -3599,14 +3404,12 @@ class VerticalTabBrowser(QMainWindow):
         web_view.setUrl(viewer_url)
 
     def display_url_for(self, web_view) -> str:
-        """アドレスバー・履歴・ブックマーク等に表示すべきURLを返す。
-        PDFビューアタブの場合は内部URLではなく元のPDF URLを返す。"""
+        """アドレスバー・履歴・ブックマーク等に表示すべきURLを返す。"""
         if web_view is None:
             return ""
         raw = web_view.url().toString()
-        # strollon-pdf:// のビューアURLであれば digest を抽出して元URLを逆引きする。
-        # QUrl.toString() のパーセントエンコーディングの揺らぎに依存しないよう
-        # viewer URLそのものをキーにするのではなく sha-256 をキーにしている。
+        # strollon-pdf:// のビューアURLなら digest を抽出して元URLを逆引きする
+        # （viewer URL ではなく sha-256 をキーにして、文字列化の揺らぎを避ける）。
         digest = digest_from_viewer_url(raw)
         if digest:
             original = self._pdf_digest_to_original.get(digest)
@@ -3615,10 +3418,7 @@ class VerticalTabBrowser(QMainWindow):
         return raw
 
     def _hook_explicit_save_actions(self, page):
-        """「名前を付けて保存」系のコンテキストメニュー操作を検知できるようにする。
-        これらの操作から生じたダウンロードはPDFビューアへの差し替え対象から除外する。
-        ページオブジェクトの id() は GC 後に再利用されるため、ページに直接
-        トークン属性を付与して管理し id() 依存を排除する。"""
+        """「名前を付けて保存」系のコンテキストメニュー操作を検知できるようにする。"""
         try:
             from PySide6.QtWebEngineCore import QWebEnginePage as _Page
             for action_enum in (
@@ -3632,8 +3432,7 @@ class VerticalTabBrowser(QMainWindow):
             log(f"[WARN] _hook_explicit_save_actions failed: {e}")
 
     def _mark_explicit_save(self, page):
-        """ページにUUIDトークンを付与してexplicit_saveセットに登録する。
-        id() の再利用リスクを避けるためオブジェクト本体にトークンを保持させる。"""
+        """ページにUUIDトークンを付与してexplicit_saveセットに登録する。"""
         import uuid as _uuid
         token = _uuid.uuid4().hex
         try:
@@ -3657,38 +3456,58 @@ class VerticalTabBrowser(QMainWindow):
                 toast.text_fields = [title, message]
                 toaster.show_toast(toast)
             elif _os == "Linux":
-                import subprocess, shutil
-                if shutil.which("notify-send"):
-                    subprocess.Popen(
-                        ["notify-send", "-a", "Strollon", title, message],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    )
+                self._send_linux_notification(title, message)
         except Exception as _e:
             log(f"[WARN] OS notification failed: {_e}")
+
+    @staticmethod
+    def _linux_clean_env() -> dict:
+        """外部コマンド（notify-send）起動用の環境変数を作る。"""
+        import os as _o
+        env = dict(_o.environ)
+        appdir = env.get("APPDIR", "")
+        if appdir:
+            for key in ("LD_LIBRARY_PATH", "PATH", "XDG_DATA_DIRS", "GIO_EXTRA_MODULES"):
+                if key in env:
+                    kept = [p for p in env[key].split(_o.pathsep)
+                            if p and not p.startswith(appdir)]
+                    if kept:
+                        env[key] = _o.pathsep.join(kept)
+                    else:
+                        env.pop(key, None)
+            for key in ("LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
+                env.pop(key, None)
+        return env
+
+    def _send_linux_notification(self, title: str, message: str):
+        """Linux のデスクトップ通知（notify-send）。"""
+        import shutil, subprocess, threading
+        exe = shutil.which("notify-send", path=self._linux_clean_env().get("PATH"))
+        if not exe:
+            log("[WARN] OS notification: notify-send が見つかりません"
+                "（libnotify-bin / libnotify パッケージが必要です）")
+            return
+        env = self._linux_clean_env()
+
+        def _run():
+            try:
+                # "--" を挟み、ファイル名が "-" で始まってもオプション扱いされないようにする
+                r = subprocess.run(
+                    [exe, "-a", "Strollon", "--", title, message],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                if r.returncode != 0:
+                    err = r.stderr.decode("utf-8", "replace").strip()
+                    log(f"[WARN] OS notification: notify-send が失敗しました "
+                        f"(code={r.returncode}): {err}")
+            except Exception as _e:
+                log(f"[WARN] OS notification: notify-send 実行エラー: {_e}")
+
+        threading.Thread(target=_run, daemon=True).start()
     
     def _apply_fixed_tab_width(self, fixed: bool, width: int | None = None):
-        """
-        縦タブ幅固定モードの適用/解除。
-
-        1.3.1.1 バグ修正: 以前は QSplitter.setStretchFactor() や、独自の
-        resizeEvent() オーバーライドで毎回 setSizes() を計算し直す実装
-        だったが、実機で「画面・タブエリア双方で横スクロールができなく
-        なる」という重大な不具合が報告された。resizeEvent 内での手動の
-        setSizes() 呼び出しが、Qtの通常のレイアウト計算や
-        QWebEngineView側のジオメトリ・スクロール状態の更新と競合して
-        いたためと考えられる。
-        QWidget.setFixedWidth()（内部的には最小幅・最大幅を同じ値に
-        するだけ）というQtの標準的な機構に切り替え、独自の
-        resizeEvent()・splitterMoved 追跡は完全に廃止した。この方式
-        では、固定中はスプリッター自体が物理的にその方向へ動かせなく
-        なるため、手動ドラッグとの競合も原理的に起こり得ない。
-
-        width を指定した場合はその幅（px）を固定幅として使う（起動時、
-        保存されていた幅を復元する場合）。省略した場合は、その時点の
-        タブパネルの実際の幅をそのまま固定幅として採用する（設定画面で
-        ライブに有効化した場合）。設定への保存はここでは行わない
-        （呼び出し元の責任。apply_settings() 参照）。
-        """
+        """縦タブ幅固定モードの適用/解除。"""
         self._fixed_tab_width_enabled = fixed
         if not fixed:
             self._fixed_tab_pane_width = None
@@ -3723,15 +3542,8 @@ class VerticalTabBrowser(QMainWindow):
         browser_widget = self.create_browser_area()
         splitter.addWidget(browser_widget)
         
-        # 縦タブ幅固定モード。
-        # 参照を保持しておき、apply_settings() から設定変更時にも即座に
-        # 反映できるようにする（apply_settings() は __init__ で init_ui() より
-        # 先に一度呼ばれるため、その時点ではまだ self.main_splitter が
-        # 存在しない。そのため初期値はここで直接設定し、以降の設定変更分は
-        # apply_settings() 側の hasattr ガードで反映する）。
-        # 1.3.1.1 バグ修正: 固定幅そのもの（fixed_tab_width_px）が保存
-        # されておらず、有効化して再起動すると毎回デフォルトの200pxに
-        # リセットされてしまっていた。保存されていた幅を読み込んで復元する。
+        # 縦タブ幅固定モード。参照を保持し、apply_settings() から設定変更時にも反映できるようにする。
+        # apply_settings() は init_ui() より先に呼ばれるため、初期値はここで直接設定し、保存済みの幅（fixed_tab_width_px）を復元する。
         self.main_splitter = splitter
         saved_width = self.settings.value("fixed_tab_width_px", 200, type=int)
         if not saved_width or saved_width <= 0:
@@ -3743,15 +3555,7 @@ class VerticalTabBrowser(QMainWindow):
         main_layout.addWidget(splitter)
     
     def _restore_muted_zoom(self, tab_data):
-        """
-        1.3.0.0: セッションデータの1タブ分の辞書から、保存されていた
-        ミュート状態・画面拡大率を取り出すヘルパー。
-
-        1.2.1.0 以前に保存されたセッションファイルには "muted" / "zoom"
-        キー自体が存在しないため、その場合は安全にデフォルト値
-        （ミュート無し・100%）にフォールバックする。万一値の型が
-        壊れている場合（手動編集等）も同様にフォールバックする。
-        """
+        """セッションデータの1タブ分の辞書から、保存されていたミュート状態・画面拡大率を取り出すヘルパー。"""
         muted = bool(tab_data.get("muted", False))
         zoom = tab_data.get("zoom", 1.0)
         try:
@@ -3770,16 +3574,9 @@ class VerticalTabBrowser(QMainWindow):
             reason = "初回起動" if IS_FIRST_RUN else "バージョン更新"
             log(f"[INFO] {reason}: ウェルカムページを表示します")
 
-            # 1.0.2.0: 以前はここで無条件に return していたため、バージョン
-            # 更新時に起動時設定が「前回のタブを復元する」になっていても
-            # 保存済みセッションが一切開かれず、さらにその後の終了時に
-            # save_current_session() が「ウェルカムページ1枚だけ」の状態で
-            # 上書き保存してしまい、以前のタブ情報が完全に失われていた
-            # （ASI-0005）。
-            # 更新時（初回起動は対象外＝そもそも復元するセッションが無い）は、
-            # 起動時設定が「前回のタブを復元する」であれば、まず保存済みの
-            # タブを非アクティブで復元し、その上でウェルカムページを追加の
-            # タブとして開いて選択状態にする。
+            # 更新時（初回起動は対象外）は、起動時設定が「前回のタブを復元する」なら、
+            # まず保存済みタブを非アクティブで復元し、その上でウェルカムページを追加のタブとして開いて選択する
+            # （ここで return すると、保存済みセッションが開かれず、終了時に上書きされてタブ情報が失われる）。
             restored_any = False
             if not IS_FIRST_RUN:
                 startup_action = self.settings.value("startup_action", 0, type=int)
@@ -3798,9 +3595,7 @@ class VerticalTabBrowser(QMainWindow):
             if restored_any:
                 log("[INFO] 更新前のセッションをウェルカムページと一緒に復元しました")
 
-            # sync() は main() で既に呼ばれているが、
-            # ここでも呼んで確実に新バージョンをファイルへ書き込む
-            # （次回起動時に IS_UPDATED が False になることを保証する）
+            # sync() は main() でも呼んでいるが、ここでも呼んで確実に新バージョンを書き込む（次回起動で IS_UPDATED が False になる）。
             self.settings.sync()
             # 初回起動時: フィルタファイルが未取得であれば自動ダウンロード開始
             if IS_FIRST_RUN and hasattr(self, "adblock_manager") and not self.adblock_manager._filter_path.exists():
@@ -3863,9 +3658,7 @@ class VerticalTabBrowser(QMainWindow):
             tabs_data.append({
                 "url": url,
                 "title": item.web_view.title() or "",
-                # 1.3.0.0: ミュート状態と画面拡大率(Ctrl+ +/-/0)もタブ情報として
-                # 保存する。読み込み側は _restore_muted_zoom() で、これらの
-                # キーが無い古いセッションファイルにも対応する。
+                # ミュート状態と画面拡大率(Ctrl+ +/-/0)もタブ情報として保存する（読み込み側 _restore_muted_zoom() は古いセッションファイルにも対応）。
                 "muted": item.is_muted,
                 "zoom": self._zoom_levels.get(item.web_view, 1.0),
             })
@@ -3882,43 +3675,28 @@ class VerticalTabBrowser(QMainWindow):
     
     def setup_shortcuts(self):
         """キーボードショートカットを設定"""
-        # Ctrl+T: 新しいタブ
         QShortcut(QKeySequence("Ctrl+T"), self).activated.connect(
             lambda: self.add_new_tab(self.settings.value("homepage", "strollon://start")))
-        # Ctrl+W: 現在のタブを閉じる
         QShortcut(QKeySequence("Ctrl+W"), self).activated.connect(self.close_current_tab)
-        # Ctrl+Tab: 次のタブ（下）
         QShortcut(QKeySequence("Ctrl+Tab"), self).activated.connect(self.switch_to_next_tab)
-        # Ctrl+Shift+Tab: 前のタブ（上）
         QShortcut(QKeySequence("Ctrl+Shift+Tab"), self).activated.connect(self.switch_to_prev_tab)
-        # Ctrl+F: ページ内検索
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self.find_in_page)
         # ズームイン: Ctrl++ (= Ctrl+Shift+=) / Ctrl+= / Ctrl+; (JISキーボードの+無シフト)
         QShortcut(QKeySequence("Ctrl++"), self).activated.connect(self.zoom_in)
         QShortcut(QKeySequence("Ctrl+="), self).activated.connect(self.zoom_in)
         QShortcut(QKeySequence("Ctrl+Shift+="), self).activated.connect(self.zoom_in)
         QShortcut(QKeySequence("Ctrl+;"), self).activated.connect(self.zoom_in)
-        # ズームアウト: Ctrl+-
         QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(self.zoom_out)
-        # ズームリセット: Ctrl+0
         QShortcut(QKeySequence("Ctrl+0"), self).activated.connect(self.zoom_reset)
-        # F5: 再読み込み
         QShortcut(QKeySequence("F5"), self).activated.connect(self.reload_page)
-        # Ctrl+R: 再読み込み（F5の代替）
         QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.reload_page)
-        # Ctrl+L: アドレスバーにフォーカス
         QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(self._focus_address_bar)
-        # Alt+←: 戻る
         QShortcut(QKeySequence("Alt+Left"), self).activated.connect(self._go_back)
-        # Alt+→: 進む
         QShortcut(QKeySequence("Alt+Right"), self).activated.connect(self._go_forward)
-        # Ctrl+Shift+N: シークレットタブを開く
         QShortcut(QKeySequence("Ctrl+Shift+N"), self).activated.connect(
             lambda: self.add_new_tab(
                 self.settings.value("homepage", "strollon://start"), incognito=True))
-        # Ctrl+H: 履歴を開く
         QShortcut(QKeySequence("Ctrl+H"), self).activated.connect(self.show_history_dialog)
-        # Ctrl+D: 現在のページをブックマークに追加
         QShortcut(QKeySequence("Ctrl+D"), self).activated.connect(self.add_bookmark_from_current_tab)
         log("[INFO] Shortcuts registered")
     
@@ -4003,7 +3781,6 @@ class VerticalTabBrowser(QMainWindow):
             self._zoom_label.setAttribute(Qt.WA_TranslucentBackground)
         self._zoom_label.setText(f"{pct}%")
         self._zoom_label.adjustSize()
-        # URLバー内の右端に配置
         self._zoom_label.move(
             self.url_bar.width() - self._zoom_label.width() - 4,
             (self.url_bar.height() - self._zoom_label.height()) // 2
@@ -4029,9 +3806,8 @@ class VerticalTabBrowser(QMainWindow):
         """更新通知（今すぐ更新 / 後で確認）"""
         from html import escape as _escape
 
-        # latest_version/message は更新チェックサーバーからの応答値。
-        # HTMLエスケープしてインジェクションを防ぎつつ、messageに含まれ得る
-        # 改行文字や "<br>" は意図通り改行として表示されるよう変換する。
+        # latest_version/message は更新チェックサーバーの応答値。HTMLエスケープしてインジェクションを防ぎつつ、
+        # message に含まれ得る改行や "<br>" は意図通り改行として表示する。
         safe_version = _escape(str(latest_version))
         safe_message = _format_update_message_html(message)
 
@@ -4062,12 +3838,10 @@ class VerticalTabBrowser(QMainWindow):
         menu = QMenu(self)
         menu.setStyleSheet(STYLES['menu'])
         
-        # 新しいタブ
         new_tab_action = QAction(qta.icon('fa5s.plus', color=STYLES['icon_color_accent']), "新しいタブ", self)
         new_tab_action.triggered.connect(lambda: self.add_new_tab(self.settings.value("homepage", "strollon://start")))
         menu.addAction(new_tab_action)
         
-        # シークレットタブ
         incognito_action = QAction(qta.icon('fa5s.user-secret', color=STYLES['icon_color_incognito']), "シークレットタブ", self)
         incognito_action.triggered.connect(lambda: self.add_new_tab(
             self.settings.value("homepage", "strollon://start"), incognito=True))
@@ -4075,41 +3849,34 @@ class VerticalTabBrowser(QMainWindow):
         
         menu.addSeparator()
         
-        # ブックマーク
         bookmark_action = QAction(qta.icon('fa5s.star', color=STYLES['icon_color_bookmark']), "ブックマーク", self)
         bookmark_action.triggered.connect(self.show_bookmarks_dialog)
         menu.addAction(bookmark_action)
         
-        # 履歴
         history_action = QAction(qta.icon('fa5s.history', color=STYLES['icon_color_default']), "履歴", self)
         history_action.triggered.connect(self.show_history_dialog)
         menu.addAction(history_action)
         
-        # ダウンロード
         download_action = QAction(qta.icon('fa5s.download', color=STYLES['icon_color_default']), "ダウンロード", self)
         download_action.triggered.connect(self.show_download_dialog)
         menu.addAction(download_action)
         
         menu.addSeparator()
         
-        # ローカルファイルを開く
         local_action = QAction(qta.icon('fa5s.folder-open', color=STYLES['icon_color_default']), "ローカルファイルを開く", self)
         local_action.triggered.connect(self.open_local_file)
         menu.addAction(local_action)
         
-        # ページ内を検索
         find_action = QAction(qta.icon('fa5s.search', color=STYLES['icon_color_default']), "ページ内を検索", self)
         find_action.triggered.connect(self.find_in_page)
         menu.addAction(find_action)
         
-        # ページを保存
         save_page_action = QAction(qta.icon('fa5s.camera', color=STYLES['icon_color_default']), "ページを保存", self)
         save_page_action.triggered.connect(self.save_page)
         menu.addAction(save_page_action)
         
         menu.addSeparator()
 
-        # 他のブラウザで開く（サブメニュー）
         send_menu = QMenu("他のブラウザで開く", self)
         send_menu.setStyleSheet(STYLES['menu'])
         send_menu.setIcon(qta.icon('fa5s.external-link-alt', color=STYLES['icon_color_default']))
@@ -4119,7 +3886,6 @@ class VerticalTabBrowser(QMainWindow):
             send_menu.addAction(act)
         menu.addMenu(send_menu)
 
-        # 常に最前面（現在の状態に応じてラベルを切り替え）
         _aot_on = self.settings.value("always_on_top", False, type=bool)
         _aot_label = "最前面表示を無効にする" if _aot_on else "常に最前面に表示する"
         aot_action = QAction(
@@ -4131,35 +3897,26 @@ class VerticalTabBrowser(QMainWindow):
 
         menu.addSeparator()
 
-        # 設定（設定タブを開く）
         settings_action = QAction(qta.icon('fa5s.cog', color=STYLES['icon_color_default']), "設定", self)
         settings_action.triggered.connect(self.show_main_dialog)
         menu.addAction(settings_action)
 
-        # ブラウザについて
         about_action = QAction(qta.icon('fa5s.info-circle', color=STYLES['icon_color_default']), "ブラウザについて", self)
         about_action.triggered.connect(self.show_about_dialog)
         menu.addAction(about_action)
 
         menu.addSeparator()
 
-        # 終了
         exit_action = QAction(qta.icon('fa5s.sign-out-alt', color=STYLES['icon_color_danger']), "終了", self)
         exit_action.triggered.connect(self.close)
         menu.addAction(exit_action)
         
-        # メニューを表示（ボタンの下に）
         sender = self.sender()
         if sender:
             menu.exec(sender.mapToGlobal(sender.rect().bottomLeft()))
     
     def _get_external_browsers(self) -> list:
-        """
-        外部ブラウザのリストを返す。
-        Windows: 存在確認なし（なければ Popen が失敗するだけ）
-        Linux  : shutil.which() で実際にインストール済みのものだけ返す
-        戻り値: [(表示名, コマンド), ...]
-        """
+        """外部ブラウザのリストを返す。"""
         import shutil
         import platform as _pl
         candidates = []
@@ -4192,36 +3949,41 @@ class VerticalTabBrowser(QMainWindow):
                 candidates.append(("（利用可能なブラウザが見つかりません）", ""))
         return candidates
 
-    def _open_in_browser(self, cmd: str, url: str = ""):
-        """指定コマンドの外部ブラウザで URL を開く。
-        url 省略時は現在アクティブなタブの URL を使用する。
-        """
+    def _open_in_browser(self, cmd: str, url: str = "", source_item=None):
+        """指定コマンドの外部ブラウザで URL を開く。"""
         if not cmd:
             return
-        if not url:
+        if source_item is None:
             current_item = self.tab_list.currentItem()
             if not current_item or not isinstance(current_item, TabItem):
                 return
-            url = self.display_url_for(current_item.web_view)
-        if not url or url.startswith("about:") or url.startswith("data:"):
+            source_item = current_item
+        if not url:
+            url = self.display_url_for(source_item.web_view)
+        # 内部ページなど他のブラウザで開けないURLは送らない（送信扱いでタブが閉じてしまうため）
+        if not url.lower().startswith(("http://", "https://", "file://", "ftp://")):
             return
         import subprocess
         try:
             subprocess.Popen([cmd, url])
             log(f"[INFO] SendURL: opened {url} in {cmd}")
+            if self.settings.value("close_tab_after_external_open", False, type=bool):
+                # メニュー処理中に破棄しないよう、イベントループに戻ってから閉じる
+                QTimer.singleShot(0, lambda it=source_item: self._close_tab_after_send(it))
         except Exception as e:
             log(f"[ERROR] SendURL: failed to open {cmd}: {e}")
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "エラー", f"ブラウザを起動できませんでした:\n{e}")
 
-    def _apply_always_on_top(self):
-        """
-        always_on_top フラグをウィンドウに適用する。
+    def _close_tab_after_send(self, item):
+        """1.4.0.0: 他のブラウザへ送信済みのタブを閉じる（既に無ければ何もしない）。"""
+        for i in range(self.tab_list.count()):
+            if self.tab_list.item(i) is item:
+                self.close_tab_by_item(item)
+                return
 
-        Windows: ctypes.SetWindowPos で Z-order のみ変更（ウィンドウ破棄なし）。
-                 64bit HWND に対応するため argtypes を明示的に設定する。
-        Linux:   setWindowFlags → 遅延 show でメニュー消滅後に再表示。
-        """
+    def _apply_always_on_top(self):
+        """always_on_top フラグをウィンドウに適用する。"""
         import platform as _pl
         always_on_top = self.settings.value("always_on_top", False, type=bool)
         log(f"[INFO] _apply_always_on_top: always_on_top={always_on_top}, winId={int(self.winId())}")
@@ -4304,16 +4066,14 @@ class VerticalTabBrowser(QMainWindow):
             try:
                 dialog.exec()
             finally:
-                # 1.3.1.0: 親(self)付きの QDialog は exec() が戻っても破棄されず、
-                # 呼ぶたびにメインウィンドウの子として蓄積していた。
+                # 親(self)付きの QDialog は exec() 後も破棄されずメインウィンドウの子として蓄積するため、deleteLater() する。
                 dialog.deleteLater()
     
     def _reload_settings_tab_slot(self):
         """strollon://settings タブをメインスレッドでリロードするスロット。"""
         for i in range(self.tab_list.count()):
             item = self.tab_list.item(i)
-            # 1.0.2.0: 終了処理中は item.web_view が None 化されていることが
-            # あるため（ASI-0004系）、hasattr だけでなく None チェックも行う。
+            # 終了処理中は item.web_view が None 化されていることがあるため、hasattr だけでなく None チェックも行う。
             if (hasattr(item, 'web_view') and item.web_view is not None
                     and item.web_view.url().toString().startswith("strollon://settings")):
                 item.web_view.reload()
@@ -4349,7 +4109,6 @@ class VerticalTabBrowser(QMainWindow):
             self._js_reload_downloads_page()
             return
 
-        # 進捗データをJSONで構築
         updates = []
         for dl in active:
             total = dl.totalBytes()
@@ -4380,8 +4139,7 @@ class VerticalTabBrowser(QMainWindow):
                 break
 
     def show_download_dialog(self):
-        """ダウンロード一覧を開く。strollon://downloads タブが既に開いていれば
-        そのタブに切り替えてリロードし、なければ新規タブで開く。"""
+        """ダウンロード一覧を開く。"""
         target = "strollon://downloads"
         for i in range(self.tab_list.count()):
             item = self.tab_list.item(i)
@@ -4400,7 +4158,7 @@ class VerticalTabBrowser(QMainWindow):
             try:
                 dialog.exec()
             finally:
-                dialog.deleteLater()  # 1.3.1.0: 蓄積防止（find_in_page 参照）
+                dialog.deleteLater()  # 蓄積防止（find_in_page 参照）
 
 
     def add_bookmark_from_current_tab(self):
@@ -4414,7 +4172,7 @@ class VerticalTabBrowser(QMainWindow):
             try:
                 result = dialog.get_result() if dialog.exec() else None
             finally:
-                dialog.deleteLater()  # 1.3.1.0: 蓄積防止（find_in_page 参照）
+                dialog.deleteLater()  # 蓄積防止（find_in_page 参照）
             if result:
                 self.bookmark_manager.add_bookmark(
                     result["title"],
@@ -4427,36 +4185,17 @@ class VerticalTabBrowser(QMainWindow):
         widget = QWidget()
         widget.setStyleSheet(STYLES['tab_list'])
         layout = QVBoxLayout(widget)
-        # 1.1.0.0 バグ修正 (ASI-0004・続き): ボタン自体の高さ(32px)は
-        # 既に一致していたが、置かれている親要素の「上余白」が
-        # ずれていたため縦位置（＝底辺）が揃っていなかった。
-        #   ・URLバー側: QToolBar の padding: 6px（STYLES['toolbar']）
-        #     → ボタン上端は y=6
-        #   ・タブ一覧側: 元は上下左右すべて 8px
-        #     → +ボタン上端は y=8（2pxずれる）
-        # 上マージンだけツールバー側の 6px に合わせることで、
-        # 高さだけでなく上端・下端の位置も一致させる。
-        # （左右・下のマージンは見た目に影響しないため 8px のまま）
+        # 上マージンだけツールバー側の 6px に合わせ、URLバー側のボタンとタブ一覧側の+ボタンの上端を揃える
+        # （QToolBar の padding は 6px だが、元は上下左右すべて 8px だった）。
         layout.setContentsMargins(8, 6, 8, 8)
-        # 1.1.0.0 バグ修正 (ASI-0004・続きその2): +ボタンとタブ一覧の間の
-        # スペーシングが8pxだと、タブ一覧の上辺(y=46)が「URLバー(44px)+
-        # ロード進捗バー(3px)」とブラウザ領域の境目(y=47)より1px高い位置に
-        # 来てしまい、右側のツールバー/ブラウザ境界線と少しズレて見えていた。
-        # 1px分だけ広げて、タブ一覧の上辺をその境目にきっちり合わせる。
+        # スペーシングを9pxにして、タブ一覧の上辺を「URLバー+ロード進捗バー」とブラウザ領域の境目(y=47)に合わせる。
         layout.setSpacing(9)
         
         # 新規タブボタン（横幅いっぱいに拡張）
         new_tab_btn = QPushButton()
         new_tab_btn.setIcon(qta.icon('fa5s.plus', color=STYLES['icon_color_new_tab']))
         new_tab_btn.setToolTip("新規タブ")
-        # 1.1.0.0 バグ修正 (ASI-0004): URLバーの各ボタン（戻る・進む・
-        # 再読込・ブックマーク・メニュー）は setFixedSize(32, 32) で
-        # QSSのpadding/borderに影響されない厳密な32px固定高さになっている。
-        # 対してこのボタンは setMinimumHeight(36) のみだったため、
-        # button_secondary の padding(8px×2)+border(1px×2) が上乗せされ、
-        # 実際の高さが32pxより数px大きくなっていた。
-        # setFixedHeight(32) にして高さをURLバー側のボタンと揃える
-        # （幅はレイアウトに合わせて可変のまま）。
+        # URLバーのボタン（setFixedSize(32, 32)）と高さを揃えるため setFixedHeight(32)（幅はレイアウトに合わせて可変）。
         new_tab_btn.setFixedHeight(32)
         new_tab_btn.setStyleSheet(STYLES['button_secondary'])
         new_tab_btn.clicked.connect(lambda: self.add_new_tab(self.settings.value("homepage", "strollon://start")))
@@ -4466,7 +4205,6 @@ class VerticalTabBrowser(QMainWindow):
         self.tab_list.currentItemChanged.connect(self.on_tab_changed)
         self.tab_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tab_list.customContextMenuRequested.connect(self.show_tab_context_menu)
-        # ドラッグ&ドロップによるタブ並び替えを有効化
         self.tab_list.setDragDropMode(QListWidget.InternalMove)
         self.tab_list.setDefaultDropAction(Qt.MoveAction)
         self.tab_list.model().rowsMoved.connect(self._on_tabs_reordered)
@@ -4510,15 +4248,13 @@ class VerticalTabBrowser(QMainWindow):
         self.url_bar = UrlLineEdit()
         self.url_bar.setPlaceholderText("URLを入力またはキーワードで検索")
         self.url_bar.returnPressed.connect(self.navigate_to_url)
-        # オートコンプリート
         self._completer_model = QStringListModel()
         self._url_completer = QCompleter(self._completer_model, self)
         self._url_completer.setCaseSensitivity(Qt.CaseInsensitive)
         self._url_completer.setFilterMode(Qt.MatchContains)
         self._url_completer.setMaxVisibleItems(12)
-        # UnfilteredPopupCompletion: モデルの内容をそのまま全表示。
-        # フィルタリングは _update_url_completer() で手動管理するため
-        # QCompleter 側の自動フィルタに「🔍〇〇を検索」が消される問題を防ぐ。
+        # UnfilteredPopupCompletion: モデルの内容をそのまま全表示する。
+        # フィルタリングは _update_url_completer() で手動管理し、「🔍〇〇を検索」が自動フィルタで消えるのを防ぐ。
         self._url_completer.setCompletionMode(QCompleter.UnfilteredPopupCompletion)
         self.url_bar.setCompleter(self._url_completer)
         self.url_bar.textEdited.connect(self._update_url_completer)
@@ -4540,22 +4276,19 @@ class VerticalTabBrowser(QMainWindow):
         menu_btn.clicked.connect(self.show_menu)
         toolbar.addWidget(menu_btn)
         
-        # ロード進捗バー（URLバー下部・3pxの細いバー）
-        # setVisible(False) するとレイアウトが詰まって揺れるため、
-        # 常に領域を確保しつつ完了時は透明にする
+        # ロード進捗バー（URLバー下部・3px）。setVisible(False) するとレイアウトが揺れるため、
+        # 常に領域を確保し、完了時は透明にする。
         self.load_progress_bar = QProgressBar()
         self.load_progress_bar.setStyleSheet(STYLES['load_progress_bar'])
         self.load_progress_bar.setRange(0, 100)
         self.load_progress_bar.setValue(0)
         self.load_progress_bar.setTextVisible(False)
         self.load_progress_bar.setFixedHeight(3)
-        # 初期状態は透明（非ロード中）
         self.load_progress_bar.setStyleSheet(
             STYLES['load_progress_bar'] + "QProgressBar::chunk { background-color: transparent; }"
         )
         layout.addWidget(self.load_progress_bar)
         
-        # 疑似ロード進捗用タイマー
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(80)
         self._progress_timer.timeout.connect(self._advance_pseudo_progress)
@@ -4626,26 +4359,11 @@ class VerticalTabBrowser(QMainWindow):
             return self.get_search_url(text)
 
     # =================================================================
-    # コマンドライン引数の解釈（1.1.0.0で導入。1.2.0.0の既定のブラウザ
-    # 対応以降、Windows/Linuxの関連付け起動で日常的に使われる経路）
+    # コマンドライン引数の解釈
     # =================================================================
-    # 既定のブラウザに指定された場合、Windowsは
-    #     "Strollon.exe" "<URLまたはファイルパス>"
-    # の形でStrollonを起動する（\shell\open\command の %1 展開）。
-    # また、Windowsの検索ボックス連携では
-    #     "Strollon.exe" "? 検索語"
-    # という形式で呼ばれることがある（Vista以来の慣習）。
-    #
-    # コマンドライン引数は「OSまたは任意の他アプリが自由に指定できる、
-    # 信頼できない入力」である点で process_url_or_search が受け取る
-    # アドレスバー入力（＝ユーザー本人による直接入力）とは性質が異なる。
-    # 特に process_url_or_search は strollon:// をそのまま通すが、
-    # ここではそれを絶対に許してはならない
-    # （他の任意のローカルアプリが Strollon.exe を偽装リンクとして
-    # 起動し、内部ページを直接叩いてくる可能性を潰しておく多層防御。
-    # strollon://settings/save 等はアクショントークンで別途守られている
-    # が、それに加えてそもそも入口を塞ぐ）。
-    # =================================================================
+    # 既定のブラウザ指定時は `Strollon.exe "<URLまたはファイルパス>"`、Windows検索連携では `"? 検索語"` の形で起動される。
+    # CLI引数は他アプリが自由に指定できる信頼できない入力なので、アドレスバー入力と違い strollon:// は通さない
+    # （内部ページを直接叩かれる経路を入口で塞ぐ多層防御。状態変更はトークンでも別途守られている）。
 
     # CLI引数として受理するURLスキーム（許可リスト方式）。
     # strollon:// / strollon-pdf:// は明示的に対象外＝内部専用。
@@ -4655,12 +4373,7 @@ class VerticalTabBrowser(QMainWindow):
 
     @staticmethod
     def _cli_arg_looks_like_local_path(arg: str) -> bool:
-        """
-        スキームなしの引数が「ローカルファイルパスらしいか」を判定する。
-        ファイル関連付け経由（.html等をダブルクリック）で起動された場合、
-        渡ってくるのはURLではなく生のパスであるため、これを検出して
-        file:// へ変換する必要がある。
-        """
+        """スキームなしの引数が「ローカルファイルパスらしいか」を判定する。"""
         if re.match(r'^[a-zA-Z]:[\\/]', arg):       # C:\... や C:/...
             return True
         if arg.startswith('\\\\') or arg.startswith('//'):  # \\server\share\...
@@ -4672,18 +4385,13 @@ class VerticalTabBrowser(QMainWindow):
         return False
 
     def resolve_cli_arg(self, arg: str) -> str | None:
-        """
-        コマンドライン引数1個を、開くべきURL文字列に変換する。
-        開くべきでない（Chromiumフラグ・不正なスキーム等）と判断した
-        場合は None を返す。
-        """
+        """コマンドライン引数1個を、開くべきURL文字列に変換する。"""
         arg = arg.strip()
         if not arg:
             return None
 
-        # 自前で sys.argv に足しているChromiumフラグ（-flag / --flag）や、
-        # 他のアプリが渡してきた未知のオプションらしきものは対象外。
-        # URL/ファイルパスが "-" で始まることは実質ないため安全に除外できる。
+        # 自前で足した Chromium フラグや、未知のオプションらしきもの（先頭が "-"）は対象外。
+        # URL/ファイルパスが "-" で始まることは実質ないため、安全に除外できる。
         if arg.startswith("-"):
             return None
 
@@ -4702,9 +4410,8 @@ class VerticalTabBrowser(QMainWindow):
             log(f"[WARN] CLI: dangerous pseudo-scheme rejected: {arg!r}")
             return None
 
-        # 内部専用スキームは常に拒否（strollon:// / strollon-pdf://）。
-        # 許可リストに含まれないその他のスキーム（chrome:, about: 等)も
-        # ここでまとめて弾かれる。
+        # 内部専用スキーム（strollon:// / strollon-pdf://）は常に拒否する。
+        # 許可リスト外のスキーム（chrome:, about: 等）もここで弾かれる。
         if "://" in arg:
             if lowered.startswith(self._CLI_ALLOWED_SCHEMES):
                 return arg
@@ -4726,14 +4433,7 @@ class VerticalTabBrowser(QMainWindow):
         return self.get_search_url(arg)
 
     def open_cli_targets(self, args: "list[str]") -> None:
-        """
-        起動時のコマンドライン引数（sys.argv[1:] 相当）を解釈し、
-        開くべきものをそれぞれ新規タブとして開く。
-        複数指定された場合はChromeと同様、全てを新しいタブとして開き、
-        最後に解決できたものをアクティブにする。
-        引数が1つも「開くべき対象」に解決できなかった場合は何もしない
-        （通常起動時の挙動＝restore_session() の結果をそのまま維持する）。
-        """
+        """起動時のコマンドライン引数（sys.argv[1:] 相当）を解釈し、開くべきものをそれぞれ新規タブとして開く。"""
         targets: list[str] = []
         for arg in args:
             resolved = self.resolve_cli_arg(arg)
@@ -4750,22 +4450,11 @@ class VerticalTabBrowser(QMainWindow):
     # =================================================================
     # シングルインスタンス化 － サーバー側
     # =================================================================
-    # サーバー自体の起動（listen）は、Strollon.py の main() 側で
-    # start_single_instance_listener()（モジュール関数）を使って、
-    # ウィンドウ・プロファイルを作る前のごく早い段階で行う（経緯は
-    # そちらのdocstring参照、ASI-0014）。ここにある
-    # adopt_single_instance_server() は、そうして先に確保しておいた
-    # サーバーの所有権と、その間に届いていたメッセージをこのウィンドウ
-    # へ引き継ぐだけの処理。IPC通信の中身・信頼性についてはStrollon.py
-    # のシングルインスタンス化セクション冒頭のコメント参照。
-    # =================================================================
+    # サーバーの起動（listen）は Strollon.py の main() が start_single_instance_listener() で早期に行う。
+    # adopt_single_instance_server() は、先に確保したサーバーの所有権と届いていたメッセージを、このウィンドウへ引き継ぐ。
 
     def adopt_single_instance_server(self, server, pending_messages) -> None:
-        """
-        start_single_instance_listener() で先に確保しておいたサーバーを
-        このウィンドウに引き継ぐ。server が None の場合（listen()に失敗し、
-        かつ既存インスタンスも見つからなかった場合）は、保護なしで続行する。
-        """
+        """start_single_instance_listener() で先に確保しておいたサーバーをこのウィンドウに引き継ぐ。"""
         self._single_instance_server = server
         if server is None:
             return
@@ -4775,8 +4464,7 @@ class VerticalTabBrowser(QMainWindow):
         except (RuntimeError, TypeError):
             pass
         server.newConnection.connect(self._on_single_instance_connection)
-        # サーバー起動からここまでの間に届いていたメッセージを、通常の
-        # 受信経路（_apply_single_instance_message）にそのまま流す。
+        # サーバー起動以降に届いていたメッセージを、通常の受信経路（_apply_single_instance_message）に流す。
         for raw_line in pending_messages:
             self._apply_single_instance_message(raw_line)
 
@@ -4798,17 +4486,11 @@ class VerticalTabBrowser(QMainWindow):
             socket.disconnectFromServer()
 
         socket.readyRead.connect(_try_read)
-        # 接続確立とほぼ同時に書き込みが完了しているケースに備え、
-        # シグナル待ちに入る前に一度だけ即時チェックしておく。
+        # 接続確立とほぼ同時に書き込みが完了している場合に備え、シグナル待ちの前に一度だけ即時チェックする。
         _try_read()
 
     def _apply_single_instance_message(self, raw_line: str) -> None:
-        """
-        受信したJSON配列（生のCLI引数のリスト）を解釈して開く。
-        IPC経由の入力であっても、通常のCLI起動と全く同じ
-        open_cli_targets() / resolve_cli_arg() の検証を経由させる
-        （strollon:// 等の内部スキームは当然ここでも拒否される）。
-        """
+        """受信したJSON配列（生のCLI引数のリスト）を解釈して開く。"""
         import json
         args: list = []
         if raw_line:
@@ -4823,10 +4505,7 @@ class VerticalTabBrowser(QMainWindow):
             log(f"[INFO] SingleInstance: received {len(args)} arg(s) from another process")
             self.open_cli_targets(args)
 
-        # 引数の有無にかかわらず、「もう一度起動された」＝ユーザーが
-        # ブラウザを見たい合図とみなし、ウィンドウを前面に出す
-        # （引数無しの2重起動＝単にウィンドウを呼び戻したいだけ、
-        # というケースを自然にカバーするため）。
+        # 引数の有無にかかわらず、2重起動＝ユーザーがブラウザを見たい合図とみなして前面に出す。
         if self.isMinimized():
             self.showNormal()
         self.show()
@@ -4835,25 +4514,14 @@ class VerticalTabBrowser(QMainWindow):
 
     def add_new_tab(self, url, activate=True, incognito=False, _return_view=False,
                      muted=False, zoom=1.0):
-        """
-        新規タブ追加。
-
-        _return_view=True の場合は作成した QWebEngineView を返す。
-        createWindow からの呼び出し時に使用する内部フラグ。
-
-        muted / zoom:
-          1.3.0.0: セッション復元時に、保存されていたミュート状態・
-          画面拡大率を新規タブへ引き継ぐために使用する。呼び出し元を
-          省略した通常の新規タブ作成では、それぞれデフォルト値
-          （ミュート無し / 100%）のまま。
-        """
+        """新規タブ追加。"""
         web_view = QWebEngineView()
 
         # createWindow 経由の場合は呼び出し元ページのプロファイルを引き継ぐ
         # 通常は self.profile、シークレットは self.incognito_profile
         profile = self.incognito_profile if incognito else self.profile
         page = CustomWebEnginePage(profile, web_view)
-        # 1.3.0.0 バグ修正: _find_browser() 参照。詳細はそちらのdocstring。
+        # _find_browser() 参照。詳細はそちらのdocstring。
         page._browser_ref = self
         page.fullScreenRequested.connect(self.handle_fullscreen_request)
         self._hook_explicit_save_actions(page)
@@ -4865,13 +4533,10 @@ class VerticalTabBrowser(QMainWindow):
                 self.save_page()
         page.printRequested.connect(_on_print_requested)
 
-        # new_tab_requested は createWindow 経由では使わないが、
-        # JavaScript の window.open() など他の経路で発火することがある。
-        # ただし二重タブ防止のため接続しない（createWindow が直接タブを作る）。
+        # new_tab_requested は window.open() など createWindow 以外の経路でも発火しうるが、二重タブ防止のため接続しない。
 
-        # 1.0.1.0: 初回ナビゲーション(setUrl)がurlChangedを発火するより前に、
-        # 表示予定URLに応じたJS設定を確定させておく（strollon://を開いた
-        # 最初のタブでもJSが確実に有効な状態でHTMLの解釈が始まるようにする）。
+        # 初回ナビゲーション(setUrl)の前に、表示予定URLに応じたJS設定を確定させる
+        # （strollon:// の最初のタブでもJSが確実に有効な状態で解釈が始まる）。
         page._sync_javascript_for_url(QUrl(url))
 
         web_view.setPage(page)
@@ -4882,12 +4547,10 @@ class VerticalTabBrowser(QMainWindow):
         web_view.loadFinished.connect(lambda: self.on_load_finished(web_view, incognito))
         web_view.loadStarted.connect(lambda: self.on_load_started(web_view))
         web_view.loadProgress.connect(lambda p: self.on_load_progress(web_view, p))
-        # 1.3.0.0: 音声再生中インジケータ（TabItemWidget.status_icon）用。
-        # ミュート中は status_icon 側でミュートアイコンが優先表示されるため、
-        # ここでの状態更新とミュート状態が競合することはない。
+        # 音声再生中インジケータ（TabItemWidget.status_icon）用。
+        # ミュート中は status_icon 側でミュートアイコンが優先されるため、状態が競合することはない。
         page.recentlyAudibleChanged.connect(lambda audible: self.on_audio_playing_changed(web_view, audible))
 
-        # 中クリックで新タブ
         def _on_mouse_press(event, _wv=web_view):
             from PySide6.QtCore import Qt as _Qt
             if event.button() == _Qt.MiddleButton:
@@ -4902,8 +4565,7 @@ class VerticalTabBrowser(QMainWindow):
 
         tab_item = TabItem("新しいタブ", web_view, incognito=incognito)
 
-        # 1.3.0.0: 保存されていたミュート状態・ズーム率があれば復元する
-        # （muted=False, zoom=1.0 の場合は従来通りのデフォルト動作）。
+        # 保存されていたミュート状態・ズーム率があれば復元する。
         tab_item.is_muted = muted
         page.setAudioMuted(muted)
         tab_item.widget.set_muted(muted)
@@ -4912,7 +4574,6 @@ class VerticalTabBrowser(QMainWindow):
         self.tab_list.addItem(tab_item)
         self.tab_list.setItemWidget(tab_item, tab_item.widget)
 
-        # 閉じるボタンのシグナル接続
         tab_item.widget.close_requested.connect(lambda: self.close_tab_by_item(tab_item))
 
         self.tabs.append(web_view)
@@ -5004,7 +4665,6 @@ class VerticalTabBrowser(QMainWindow):
         if current is None:
             return
 
-        # 既存ウィジェットをコンテナから取り外す
         for i in reversed(range(self.web_layout.count())):
             widget = self.web_layout.itemAt(i).widget()
             if widget:
@@ -5015,8 +4675,7 @@ class VerticalTabBrowser(QMainWindow):
 
         # ----- 通常の Web タブ -----
         web_view = tab_item.web_view
-        # 1.0.2.0: 終了処理中に破棄済み（web_view=None化済み）のタブへの
-        # 遅延イベントが飛んできても静かに無視する（ASI-0004の保険）。
+        # 終了処理中に破棄済み（web_view=None）のタブへ遅延イベントが飛んできても、静かに無視する。
         if web_view is None:
             return
         self.web_layout.addWidget(web_view)
@@ -5029,7 +4688,6 @@ class VerticalTabBrowser(QMainWindow):
         web_view.setZoomFactor(zoom)
         self.update_window_title(web_view.title())
 
-        # ロード進捗バーをリセット
         self._stop_progress_bar()
 
     
@@ -5047,10 +4705,7 @@ class VerticalTabBrowser(QMainWindow):
                 break
 
     def on_audio_playing_changed(self, web_view, audible):
-        """
-        1.3.0.0: ページの音声再生状態（QWebEnginePage.recentlyAudible）が
-        変化した際に呼ばれ、対応するタブの音声再生中アイコン表示を更新する。
-        """
+        """ページの音声再生状態（QWebEnginePage.recentlyAudible）が変化した際に呼ばれ、対応するタブの音声再生中アイコン表示を更新する。"""
         for i in range(self.tab_list.count()):
             item = self.tab_list.item(i)
             if isinstance(item, TabItem) and item.web_view == web_view:
@@ -5071,15 +4726,7 @@ class VerticalTabBrowser(QMainWindow):
                     self.url_bar.home(False)
     
     def update_window_title(self, page_title):
-        """
-        ウィンドウタイトルを更新。
-
-        1.3.0.0: 設定「window_title_page_only」が有効な場合、
-        " - Strollon" のようなブラウザ名の付加を行わず、ページタイトルの
-        みを表示する。ページタイトルが空の場合（about:blank 等）は、
-        空のタイトルバーにならないよう、このモードでも BROWSER_FULL_NAME に
-        フォールバックする。
-        """
+        """ウィンドウタイトルを更新。"""
         page_only = getattr(self, "title_page_only", False)
         if page_title:
             self.setWindowTitle(page_title if page_only else f"{page_title} - {BROWSER_FULL_NAME}")
@@ -5098,7 +4745,6 @@ class VerticalTabBrowser(QMainWindow):
         # http(s):// または ftp:// スキーム付き
         if re.match(r'^https?://', t) or re.match(r'^ftp://', t):
             return True
-        # www. 始まり
         if t.startswith('www.'):
             return True
         # ドットを含み、スペースなし（example.com など）
@@ -5198,24 +4844,20 @@ class VerticalTabBrowser(QMainWindow):
         menu = QMenu(self)
         menu.setStyleSheet(STYLES['tab_context_menu'])
         
-        # タブを閉じる
         close_action = QAction(qta.icon('fa5s.times', color=STYLES['icon_color_danger']), "タブを閉じる", self)
         close_action.triggered.connect(lambda: self.close_tab_by_item(item))
         menu.addAction(close_action)
         
-        # 閉じたタブを開く
         reopen_action = QAction(qta.icon('fa5s.undo', color=STYLES['icon_color_default']), "閉じたタブを開く", self)
         reopen_action.triggered.connect(self.reopen_closed_tab)
         menu.addAction(reopen_action)
         
-        # タブを複製
         duplicate_action = QAction(qta.icon('fa5s.clone', color=STYLES['icon_color_accent']), "タブを複製", self)
         duplicate_action.triggered.connect(lambda: self.duplicate_tab(item))
         menu.addAction(duplicate_action)
         
         menu.addSeparator()
         
-        # ブックマークに追加
         bookmark_action = QAction(qta.icon('fa5s.star', color=STYLES['icon_color_bookmark']), "ブックマークに追加", self)
         bookmark_action.triggered.connect(lambda: self.add_bookmark_from_tab(item))
         menu.addAction(bookmark_action)
@@ -5233,7 +4875,6 @@ class VerticalTabBrowser(QMainWindow):
 
         menu.addSeparator()
 
-        # 他のブラウザで開く（SendURL）
         send_menu = QMenu("他のブラウザで開く", self)
         send_menu.setStyleSheet(STYLES['tab_context_menu'])
         send_menu.setIcon(qta.icon('fa5s.external-link-alt', color=STYLES['icon_color_default']))
@@ -5242,7 +4883,7 @@ class VerticalTabBrowser(QMainWindow):
             url_for_send = self.display_url_for(item.web_view)
             act.triggered.connect(
                 lambda checked=False, cmd=browser_cmd, u=url_for_send:
-                    self._open_in_browser(cmd, url=u)
+                    self._open_in_browser(cmd, url=u, source_item=item)
             )
             send_menu.addAction(act)
         menu.addMenu(send_menu)
@@ -5253,19 +4894,12 @@ class VerticalTabBrowser(QMainWindow):
         """指定されたタブアイテムを閉じる"""
         if not isinstance(item, TabItem):
             return
-        # 1.0.2.0: 終了処理中に破棄済み（web_view=None化済み）のタブへの
-        # 遅延イベントが飛んできても静かに無視する（ASI-0004の保険）。
+        # 終了処理中に破棄済み（web_view=None）のタブへ遅延イベントが飛んできても、静かに無視する。
         if item.web_view is None:
             return
         
-        # タブが1つしかない場合、そのタブを閉じた（＝開いているタブが0枚に
-        # なった）うえでブラウザを閉じる。
-        # 1.3.0.0: 以前はここでタブリストからの削除を行わずに self.close() だけ
-        # 呼んでいたため、closeEvent() の save_current_session() が「閉じた
-        # はずのタブがまだ1枚残っている」状態のセッションを保存してしまい、
-        # 次回起動時にユーザーが明示的に閉じたタブが復元されてしまっていた。
-        # 通常の（タブが複数ある場合の）閉じる処理と同じ後始末を行ってから
-        # self.close() を呼ぶことで、この不整合を解消する。
+        # タブが1つだけの場合は、そのタブを閉じた（開いているタブ0枚）うえでブラウザを閉じる。
+        # 通常のタブ閉じと同じ後始末をしてから self.close() を呼ぶ（しないと、閉じたタブが次回起動で復元されてしまう）。
         if self.tab_list.count() == 1:
             log("[INFO] TabControl: Close(Exit)")
             for i in range(self.tab_list.count()):
@@ -5279,7 +4913,6 @@ class VerticalTabBrowser(QMainWindow):
             self.close()
             return
         
-        # タブのインデックスを取得
         for i in range(self.tab_list.count()):
             if self.tab_list.item(i) == item:
                 # シークレットタブは閉じたタブスタックに追加しない
@@ -5325,7 +4958,7 @@ class VerticalTabBrowser(QMainWindow):
             try:
                 result = dialog.get_result() if dialog.exec() else None
             finally:
-                dialog.deleteLater()  # 1.3.1.0: 蓄積防止（find_in_page 参照）
+                dialog.deleteLater()  # 蓄積防止（find_in_page 参照）
             if result:
                 self.bookmark_manager.add_bookmark(
                     result["title"],
@@ -5350,25 +4983,7 @@ class VerticalTabBrowser(QMainWindow):
     
 
     def _wait_pumping_events(self, still_running_fn, timeout: float) -> bool:
-        """
-        1.0.2.0: still_running_fn() が True を返す間、Qtのイベントループを
-        回しながらポーリング待機するヘルパー。
-
-        thread.join(timeout) や QThread.wait(ms) は呼び出し元スレッド
-        （＝GUIスレッド）を完全にブロックしてしまい、その間ウィンドウが
-        「応答なし」になる。すると待機中にユーザーが行った操作（タブ切替・
-        タブを閉じる等）がイベントキューに溜まったまま処理されず、待機後の
-        後始末処理でタブが破棄された「後」にまとめて処理されてしまい、
-        既に破棄済みのタブを参照するハンドラが例外を起こす不具合があった
-        （ASI-0004）。
-
-        ここでは短い間隔で processEvents() を挟みながら待つことで、待機中も
-        ウィンドウを常に応答可能な状態に保ち、ユーザー操作をその場で
-        正常に処理できるようにする。
-
-        戻り値: timeout秒以内に still_running_fn() が False になれば True、
-                タイムアウトした場合は False。
-        """
+        """still_running_fn() が True を返す間、Qtのイベントループを回しながらポーリング待機するヘルパー。"""
         import time as _time
         deadline = _time.monotonic() + timeout
         while still_running_fn():
@@ -5380,19 +4995,9 @@ class VerticalTabBrowser(QMainWindow):
 
     def closeEvent(self, event):
         """終了時の処理"""
-        # 1.0.2.0: closeEvent()内で processEvents() を回すようになったため、
-        # 待機中にユーザーが「最後の1枚のタブ」を閉じると close_tab_by_item()
-        # から self.close() が呼ばれ、closeEvent() がまだ実行中（終了処理の
-        # 待機ループの中）のうちに *再入* してしまうケースがあった。
-        # QWidget.close() は QCloseEvent を同期的に送出するため、これは
-        # 通常のPython関数呼び出しと同じように、外側のclose処理が終わる前に
-        # 内側のclose処理が丸ごと完走してしまう、という再入呼び出しになる。
-        # 内側の呼び出しが先にタブを全て破棄・プロファイルの後始末まで
-        # 終えてしまうと、外側の呼び出しがまだ処理中だったキュー済みの
-        # シグナル（_reload_settings_tab_slot等）が、破棄済みのタブを
-        # 参照して例外を起こしていた（ASI-0004）。
-        # 既に終了処理が進行中なら、ここでは何もせず素通しし、外側の
-        # 呼び出しに後始末を一本化させる。
+        # closeEvent() 内で processEvents() を回すため、待機中に最後のタブが閉じられると close_tab_by_item() から self.close() が再入する。
+        # 内側の後始末が先に完走すると、外側が処理中のキュー済みシグナルが破棄済みタブを参照して例外になる。
+        # 既に終了処理中なら何もせず素通しし、外側の呼び出しに後始末を一本化する。
         if self._is_closing:
             event.accept()
             return
@@ -5407,22 +5012,10 @@ class VerticalTabBrowser(QMainWindow):
         if hasattr(self, "adblock_manager"):
             self.adblock_manager.flush_block_count()
 
-        # バックグラウンドスレッドが実行中のままプロセスを終了すると、
-        # ネットワークI/OやRust拡張のネイティブ処理と後始末が競合し、
-        # Windowsでヒープ破壊クラッシュ（終了時に code 0xc0000374 が
-        # コンソールに出る不具合）の原因になっていたため、ここで完了を待つ。
-        #
-        # 1.0.2.0: 以前は thread.join(timeout) で単純にGUIスレッドを
-        # ブロックしていたが、これだとQtのイベントループが一切回らず、
-        # 待機中にユーザーがタブを閉じる/切り替えるなどの操作をすると
-        # そのイベントが処理されないまま溜まってしまう。後続のタブ破棄
-        # 処理（web_viewをNone化してからのprocessEvents()呼び出し）で
-        # それらが遅れて処理されると、既にNone化されたweb_viewを参照する
-        # ハンドラ（on_tab_changed / close_tab_by_item）が例外を起こす
-        # 不具合があった（ASI-0004）。
-        # ここでは自前でポーリングしながら processEvents() を回すことで、
-        # 待機中もウィンドウを応答可能な状態に保ち、ユーザー操作をその場で
-        # 正常に処理できるようにする（＝取りこぼしによる遅延実行を防ぐ）。
+        # 実行中のバックグラウンドスレッドを残して終了すると、ネイティブ処理と後始末が競合し、
+        # Windows でヒープ破壊クラッシュ (0xc0000374) になるため、完了を待つ。
+        # thread.join() だとイベントループが止まり、待機中の操作が溜まって後続の破棄処理で例外になるため、
+        # ポーリングしながら processEvents() を回す。
         if hasattr(self, "adblock_manager") and self.adblock_manager.is_updating():
             log("[INFO] AdBlockフィルター更新の完了を待っています...")
             if not self._wait_pumping_events(self.adblock_manager.is_updating, timeout=15.0):
@@ -5430,31 +5023,15 @@ class VerticalTabBrowser(QMainWindow):
                     "完了を待たずに終了処理を続行します")
 
         if hasattr(self, "update_checker") and self.update_checker.isRunning():
-            # QThreadは実行中に破棄されるとクラッシュしうるため、
-            # ウィンドウ（延いてはこのオブジェクトへの参照）が消える前に
-            # 必ず終了を待つ。
+            # QThread は実行中に破棄されるとクラッシュしうるため、参照が消える前に必ず終了を待つ。
             log("[INFO] 更新チェックの完了を待っています...")
             if not self._wait_pumping_events(self.update_checker.isRunning, timeout=5.0):
                 log("[WARN] 更新チェックが5秒以内に終わらなかったため、"
                     "完了を待たずに終了処理を続行します")
 
-        # ------------------------------------------------------------------
-        # 全タブの QWebEngineView / QWebEnginePage を、共有プロファイル
-        # (self.profile / self.incognito_profile) より確実に先に破棄する。
-        #
-        # web_view は生成時にQtの親を持たず、非アクティブタブは
-        # on_tab_changed() で setParent(None) されるため、常にQtの
-        # ウィジェット階層から外れた状態になっている。プロファイル自体も
-        # 親を持たない。そのため、ここで明示的に順序を制御しないと、
-        # ウィンドウを閉じた後 Python のガベージコレクタが不定な順序で
-        # 解放することになり、「使用中の QWebEnginePage より先に
-        # QWebEngineProfile が破棄される」状態が起こり得た。
-        # これは Qt WebEngine で既知のクラッシュ要因であり、Windows終了時に
-        # 発生していたヒープ破壊クラッシュ（STATUS_HEAP_CORRUPTION /
-        # code 0xc0000374）の主因と考えられる。
-        # ここで「全ビュー・ページの破棄 → プロファイルの破棄」の順序を
-        # 明示的に保証する。
-        # ------------------------------------------------------------------
+        # 全タブの QWebEngineView / QWebEnginePage を、共有プロファイル(self.profile / self.incognito_profile)より先に破棄する。
+        # web_view は Qt の親を持たないため、順序を明示しないと GC が不定な順序で解放し、
+        # 使用中の Page より先に Profile が破棄されてクラッシュする（Windows終了時のヒープ破壊の主因と考えられる）。
         try:
             for i in reversed(range(self.web_layout.count())):
                 _w = self.web_layout.itemAt(i).widget()
@@ -5474,22 +5051,13 @@ class VerticalTabBrowser(QMainWindow):
             self.tabs.clear()
             self._zoom_levels.clear()
 
-            # deleteLater() で予約した破棄を実際に処理させる。
-            # QWebEngineView/Page の破棄はレンダラープロセスの終了通知など
-            # 非同期処理を伴うため、1〜2回の processEvents() では
-            # 処理しきれないことがある。複数回イベントループを回して猶予を与える。
+            # deleteLater() で予約した破棄を実際に処理させる。レンダラープロセスの終了通知など非同期処理を伴い、
+            # 1〜2回の processEvents() では足りないことがあるため、複数回回す。
             for _ in range(20):
                 QApplication.processEvents()
 
-            # 0.7.5.0 [1.0.0.0-rc3]: 以前はここで self.profile = None のように
-            # Pythonの参照を直接手放していた。参照カウントが0になった時点で
-            # PySide6がその場で「同期的に」QWebEngineProfileのC++デストラクタを
-            # 呼び出してしまうため、Chromium側でプロファイルに配送中の
-            # 内部イベント（IPCコールバック等）と競合し、実際にこの行が
-            # クラッシュ発生位置として報告された。
-            # QObjectは「処理中のイベントがある状態で直接deleteするとクラッシュ
-            # しうる」ため、直接の参照解放ではなく deleteLater() を使い、
-            # Qt自身のイベントループに則った安全な経路で破棄する。
+            # self.profile = None のような参照解放だと、PySide6 が QWebEngineProfile のデストラクタを同期的に呼び、
+            # Chromium 側の配送中イベントと競合してクラッシュする。deleteLater() で Qt のイベントループに則って破棄する。
             _profile, self.profile = self.profile, None
             _incognito_profile, self.incognito_profile = self.incognito_profile, None
             if _profile is not None:
@@ -5502,26 +5070,9 @@ class VerticalTabBrowser(QMainWindow):
         except Exception as _e:
             log(f"[WARN] Failed to tear down tabs/profiles cleanly: {_e}")
 
-        # -----------------------------------------------------------------
-        # キャッシュ削除は「全ビュー・ページ・プロファイルの破棄が終わった後」に行う
-        # -----------------------------------------------------------------
-        # 1.3.1.0: 以前はタブ破棄より前（ここより上）で行っていた。その時点では
-        # WebEngine がまだ PDF キャッシュ(strollon-pdf:// で配信中)や
-        # シークレット用ディレクトリのファイルを開いたままのため、特に Windows
-        # で rmtree が失敗して残留していた。破棄後に行うことでロックが外れた状態で
-        # 確実に削除できる（起動時の削除は二重の安全網として残している）。
-        # シークレットタブのPDFキャッシュを確実に削除
-        # -----------------------------------------------------------------
-        # 1.1.0.0 でシークレットタブの QWebEngineProfile を完全オフレコ化
-        # したため、Cookie/LocalStorage/IndexedDB/HTTPキャッシュ等はそもそも
-        # ディスクに書かれておらず、Qt側APIでの明示クリア（旧: cookieStore().
-        # deleteAllCookies() / clearHttpCache()）は不要になった。
-        # 一方 strollon-pdf:// ビューア用のPDFキャッシュ（INCOGNITO_CACHE_PATH）
-        # はStrollon独自の仕組みでディスクに書いているため、引き続き
-        # 明示的な削除が必要。rmtreeだけに頼るとファイルがロックされたままで
-        # 失敗し残留することがあるため、あくまでベストエフォート。起動時にも
-        # 同じ処理を行い、削除漏れがあれば次回起動時に確実に消す二重の
-        # 安全網にしている。
+        # キャッシュ削除は「全ビュー・ページ・プロファイルの破棄が終わった後」に行う（Windows では開いたままだと rmtree が失敗するため）。
+        # シークレットタブの Chromium 側データはディスクに書かれないが、strollon-pdf:// 用の PDF キャッシュ
+        # （INCOGNITO_CACHE_PATH）は Strollon が書くため、明示的に削除する。ベストエフォートで、削除漏れは次回起動時にも掃除する。
         import shutil as _shutil
         for _incognito_path in (INCOGNITO_CACHE_PATH,):
             try:
